@@ -1,0 +1,24 @@
+name: THERMA Daily Sync, Outcome Verification & Self-Improvement
+
+on:
+  schedule:
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  daily-sync-verify-improve:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install THERMA
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pytest
+      - name: Sync daily public data, verify matured forecast ledger outcomes, and run gated self-improvement
+        run: |
+          python scripts/07_daily_sync_verify_and_improve.py
+          python scripts/06_export_static_snapshot.py
+          pytest -v

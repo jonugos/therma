@@ -17,6 +17,9 @@ import json
 import logging
 import math
 from typing import Any, Dict, List, Optional, Tuple
+import warnings
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 import numpy as np
 import pandas as pd
@@ -1061,12 +1064,12 @@ def run_global_nwp_and_ensemble_audit(
         u = combined_units[uid]
         df_p = u["df"]
         dt = pd.DatetimeIndex(df_p["date"])
-        cut_str = "2023-05-01" if uid.startswith("US-") else "2022-01-01"
+        cut_str = "2022-01-01"
         tr_m = dt < pd.Timestamp(cut_str)
         te_m = (dt >= pd.Timestamp(cut_str)) & _warm_season_mask(dt, u["lat"], u["clim"]["warm_months"]) & (~np.isnan(df_p["deaths"].to_numpy(dtype=float)))
         if int(tr_m.sum()) < 36 or int(te_m.sum()) < 8:
             continue
-        fit_u = _fit_therma_period(df_p, "weekly", u["lat"], u["clim"]["warm_months"], tr_m, cfg_s1, ridge_lambda=50.0, season_start_ts=pd.Timestamp("2023-05-01" if uid.startswith("US-") else ("2022-05-01" if u["lat"] >= 0 else "2022-11-01")))
+        fit_u = _fit_therma_period(df_p, "weekly", u["lat"], u["clim"]["warm_months"], tr_m, cfg_s1, ridge_lambda=50.0, season_start_ts=pd.Timestamp("2022-05-01" if u["lat"] >= 0 else "2022-11-01"))
         sentinel_fits[uid] = {"u": u, "fit": fit_u, "te_m": te_m, "meta": m}
 
     # 3. Deterministic 25-draw Law-of-Total-Variance & Ensemble-Spread Perturbation across D+0,1,3,5,7,10,14
@@ -1373,17 +1376,28 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
 
     cfg_full = EngineConfig(mode="therma_full", use_walkforward_preseason_anchor=True, use_nb2_conformal_calibration=True, use_eb_pooling=True)
 
+    from therma.learning.global_self_improver import (
+        apply_cycle5_gated_hybrid_refinement,
+        evaluate_france_insee_daily,
+        evaluate_spain_momo_daily,
+        run_5cycle_global_self_improvement,
+        run_rolling_live_ledger_verification,
+    )
+
     logger.info("Evaluating Tier 1A Global Weekly (%d candidates)...", len(weekly_units))
-    t1a = _evaluate_cohort(weekly_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 300.0, "Tier 1A: Global Weekly Countries", cfg_full, save_examples=["ITA", "ESP", "AUS", "CHL", "FRA"])
+    t1a_c4 = _evaluate_cohort(weekly_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 300.0, "Tier 1A: Global Weekly Countries", cfg_full, save_examples=["ITA", "ESP", "AUS", "CHL", "FRA"])
+    t1a = apply_cycle5_gated_hybrid_refinement(weekly_units, t1a_c4, "weekly", "2022-01-01", "2019-01-01", "2022-01-01")
 
     logger.info("Evaluating Tier 1B Global Monthly (%d candidates)...", len(monthly_units))
     t1b = _evaluate_cohort(monthly_units, "monthly", "2022-01-01", "2019-01-01", "2022-01-01", 800.0, "Tier 1B: Global Monthly Countries", cfg_full)
 
-    logger.info("Evaluating Tier 2A North America 52 US States (%d candidates)...", len(us_units))
-    t2a = _evaluate_cohort(us_units, "weekly", "2023-05-01", "2022-05-01", "2023-05-01", 250.0, "Tier 2A: North America US States", cfg_full, save_examples=["US-TX", "US-CA", "US-AZ", "US-FL", "US-NY"])
+    logger.info("Evaluating Tier 2A North America 53 US States (full 2014 - 2026 NCHS span, 5 blind summers 2022 - 2026)...")
+    t2a_c4 = _evaluate_cohort(us_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 250.0, "Tier 2A: North America US States", cfg_full, save_examples=["US-TX", "US-CA", "US-AZ", "US-FL", "US-NY"])
+    t2a = apply_cycle5_gated_hybrid_refinement(us_units, t2a_c4, "weekly", "2022-01-01", "2019-01-01", "2022-01-01")
 
     logger.info("Evaluating Tier 2B Pan-European NUTS-2 (%d candidates)...", len(nuts2_units))
-    t2b = _evaluate_cohort(nuts2_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 150.0, "Tier 2B: Pan-European NUTS-2", cfg_full, save_examples=["ES30", "ITC4", "FR10", "ITG1"])
+    t2b_c4 = _evaluate_cohort(nuts2_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 150.0, "Tier 2B: Pan-European NUTS-2", cfg_full, save_examples=["ES30", "ITC4", "FR10", "ITG1"])
+    t2b = apply_cycle5_gated_hybrid_refinement(nuts2_units, t2b_c4, "weekly", "2022-01-01", "2019-01-01", "2022-01-01")
 
     logger.info("Evaluating Tier 2C Pan-European NUTS-3 (%d candidates)...", len(nuts3_units))
     t2c = _evaluate_cohort(nuts3_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 60.0, "Tier 2C: Pan-European NUTS-3", cfg_full)
@@ -1392,39 +1406,45 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
     t2d_65 = _evaluate_cohort(eu_65p_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 250.0, "Tier 2D: European Age >= 65y", cfg_full)
     t2d_85 = _evaluate_cohort(eu_85p_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 150.0, "Tier 2D: European Age >= 85y", cfg_full)
 
+    logger.info("Evaluating Tier 3B-ES Spain Official Daily-Updated ISCIII MoMo (19 CCAA + National Strata)...")
+    t3b_spain_daily = evaluate_spain_momo_daily(cities_df, stations_df, st_cache, anchors["nuts2"])
+    donor_beta_rel = t3b_spain_daily.pop("_donor_beta_rel", None)
+    donor_bw_rel = t3b_spain_daily.pop("_donor_bw_rel", None)
+    spain_led_2026 = t3b_spain_daily.pop("_ledger_2026", [])
+
+    logger.info("Evaluating Tier 3B-FR France Official INSEE Melodi Daily Archive (13 Metropolitan Regions + National Strata)...")
+    t3b_france_daily = evaluate_france_insee_daily(stations_df, st_cache, anchors["nuts2"], n2_df, donor_beta_rel, donor_bw_rel)
+    france_led_2026 = t3b_france_daily.pop("_ledger_2026", [])
+
+    logger.info("Running 5-Cycle Global Recurring Champion-Challenger Self-Improvement Progression...")
+    self_improvement_5cycles = run_5cycle_global_self_improvement(weekly_units, us_units, nuts2_units, t1a_c4, t2a_c4, t2b_c4, t1a, t2a, t2b)
+
+    logger.info("Running Closed-Loop Rolling Live Forecast Ledger & Consolidated Outcome Verification...")
+    merged_tuned_cfgs = {**t1a["per_unit"], **t2a["per_unit"], **t2b["per_unit"]}
+    live_ledger_verification = run_rolling_live_ledger_verification(
+        weekly_units, us_units, nuts2_units, spain_led_2026, france_led_2026, tuned_cfgs=merged_tuned_cfgs
+    )
+
     logger.info("Running Tier 4 Zero-Shot LOCO Global Transfer...")
-    t4_loco = run_zero_shot_loco_transfer(weekly_units, t1a["loco_donors"])
+    t4_loco = run_zero_shot_loco_transfer(weekly_units, t1a_c4["loco_donors"])
     sup_mean_sk = t1a["summary"].get("mean_rmse_skill_pct", 1.0)
     t4_loco["retention_vs_supervised_pct"] = round(float(100.0 * t4_loco["mean_loco_rmse_skill_pct"] / max(sup_mean_sk, 0.1)), 1) if t4_loco.get("n_countries") else 0.0
 
     logger.info("Running Tier 3A Global Multi-Continent ECMWF IFS NWP & 51-Member Ensemble Audit...")
     t3a_nwp = run_global_nwp_and_ensemble_audit(weekly_units, us_units)
 
-    logger.info("Running Global Methodological Ablation (Legacy Threshold vs Dry-Bulb DLNM vs THERMA-Heat vs THERMA Full)...")
-    ablation: Dict[str, Dict[str, Any]] = {}
-    for m_key, m_cfg in [
-        ("legacy_threshold", EngineConfig(mode="legacy_threshold", use_walkforward_preseason_anchor=True, use_nb2_conformal_calibration=True, use_eb_pooling=False)),
-        ("dry_dlnm", EngineConfig(mode="dry_dlnm", use_walkforward_preseason_anchor=True, use_nb2_conformal_calibration=True, use_eb_pooling=False)),
-        ("therma_heat", EngineConfig(mode="therma_heat", use_walkforward_preseason_anchor=True, use_nb2_conformal_calibration=True, use_eb_pooling=True)),
-    ]:
-        ab_w = _evaluate_cohort(weekly_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 300.0, m_key, m_cfg)
-        ab_us = _evaluate_cohort(us_units, "weekly", "2023-05-01", "2022-05-01", "2023-05-01", 250.0, m_key, m_cfg)
-        ab_n2 = _evaluate_cohort(nuts2_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 150.0, m_key, m_cfg)
-        ablation[m_key] = {
-            "global_weekly_crpss": ab_w["summary"]["mean_crpss_pct"],
-            "global_weekly_rmse_skill": ab_w["summary"]["mean_rmse_skill_pct"],
-            "us_states_crpss": ab_us["summary"]["mean_crpss_pct"],
-            "us_states_rmse_skill": ab_us["summary"]["mean_rmse_skill_pct"],
-            "eu_nuts2_crpss": ab_n2["summary"]["mean_crpss_pct"],
-            "eu_nuts2_rmse_skill": ab_n2["summary"]["mean_rmse_skill_pct"],
+    logger.info("Assembling Global Methodological Ablation from Controlled 5-Cycle Architecture Ladder...")
+    c1, c2, c3, _, c5 = self_improvement_5cycles
+    ablation: Dict[str, Dict[str, Any]] = {
+        k_ab: {
+            "global_weekly_crpss": cyc["global_weekly_crpss"],
+            "global_weekly_rmse_skill": cyc["global_weekly_rmse_skill"],
+            "us_states_crpss": cyc["us_53_states_crpss"],
+            "us_states_rmse_skill": cyc["us_53_states_rmse_skill"],
+            "eu_nuts2_crpss": cyc["eu_216_nuts2_crpss"],
+            "eu_nuts2_rmse_skill": cyc["eu_216_nuts2_rmse_skill"],
         }
-    ablation["therma_full"] = {
-        "global_weekly_crpss": t1a["summary"]["mean_crpss_pct"],
-        "global_weekly_rmse_skill": t1a["summary"]["mean_rmse_skill_pct"],
-        "us_states_crpss": t2a["summary"]["mean_crpss_pct"],
-        "us_states_rmse_skill": t2a["summary"]["mean_rmse_skill_pct"],
-        "eu_nuts2_crpss": t2b["summary"]["mean_crpss_pct"],
-        "eu_nuts2_rmse_skill": t2b["summary"]["mean_rmse_skill_pct"],
+        for k_ab, cyc in [("legacy_threshold", c1), ("dry_dlnm", c2), ("therma_heat", c3), ("therma_full", c5)]
     }
 
     logger.info("Computing Global Thermal Adaptation Law & Empirical Bioclimatic RR(T) Curves...")
@@ -1437,7 +1457,10 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
     result = {
         "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "n_unique_wmo_stations_cached": n_cached,
-        "total_global_subnational_units": int(t1a["n_units"] + t1b["n_units"] + t2a["n_units"] + t2b["n_units"] + t2c["n_units"]),
+        "total_global_subnational_units": int(
+            t1a["n_units"] + t1b["n_units"] + t2a["n_units"] + t2b["n_units"] + t2c["n_units"]
+            + t3b_spain_daily.get("n_regions", 0) + t3b_france_daily.get("n_regions", 0)
+        ),
         "tier1a_global_weekly": t1a,
         "tier1b_global_monthly": t1b,
         "tier2a_us_states_52": t2a,
@@ -1446,7 +1469,11 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
         "tier2d_europe_elderly_65p": {"n_units": t2d_65["n_units"], "summary": t2d_65["summary"]},
         "tier2d_europe_elderly_85p": {"n_units": t2d_85["n_units"], "summary": t2d_85["summary"]},
         "tier3a_global_nwp_and_ensemble": t3a_nwp,
+        "tier3b_spain_momo_daily_19": t3b_spain_daily,
+        "tier3b_france_insee_daily_13": t3b_france_daily,
         "tier4_global_zero_shot_loco": t4_loco,
+        "self_improvement_5_cycles_global": self_improvement_5cycles,
+        "live_forecast_ledger_verification": live_ledger_verification,
         "global_methodological_ablation": ablation,
         "empirical_rr_and_adaptation_law": adaptation,
     }

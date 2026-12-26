@@ -38,8 +38,10 @@ METEOSTAT_STATIONS_URL = "https://bulk.meteostat.net/v2/stations/lite.json.gz"
 METEOSTAT_DAILY_URL = "https://bulk.meteostat.net/v2/daily/{sid}.csv.gz"
 WORLDBANK_BASE = "https://api.worldbank.org/v2/country/all/indicator"
 GEONAMES_CITIES15000_URL = "https://download.geonames.org/export/dump/cities15000.zip"
+CDC_3YF8_URL = "https://data.cdc.gov/resource/3yf8-kanr.json"
 CDC_MUZY_URL = "https://data.cdc.gov/resource/muzy-jte6.json"
 CDC_R8KW_URL = "https://data.cdc.gov/resource/r8kw-7aab.json"
+SPAIN_MOMO_DAILY_URL = "https://momo.isciii.es/public/momo/data"
 OPENMETEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 OPENMETEO_ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 OPENMETEO_PREVIOUS_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
@@ -463,51 +465,327 @@ def fetch_eurostat_age_weekly(force: bool = False) -> pd.DataFrame:
 
 
 def fetch_us_cdc_state_weekly(force: bool = False) -> pd.DataFrame:
-    """Fetch and harmonize US CDC/NCHS weekly state mortality (52 US jurisdictions, 2014 - 2026) with right-censoring mask."""
+    """Fetch and harmonize full 13-year (2014 - 2026) US CDC/NCHS weekly state mortality (53 US jurisdictions)
+    combining 3yf8-kanr (2014-2019 Final), muzy-jte6 (2020-2023 Final), and r8kw-7aab (2020-2026 Live Provisional)
+    with automated 21-day provisional right-censoring detection."""
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "us_cdc_state_weekly.parquet"
-    if force or not path.exists():
-        r1 = requests.get(CDC_MUZY_URL, params={"$select": "jurisdiction_of_occurrence,week_ending_date,all_cause,influenza_and_pneumonia_j09_j18", "$limit": 20000}, timeout=45)
-        r1.raise_for_status()
-        df1 = pd.DataFrame(r1.json()).rename(columns={"jurisdiction_of_occurrence": "state", "week_ending_date": "end_date", "all_cause": "deaths", "influenza_and_pneumonia_j09_j18": "pi_deaths"})
-        df1["end_date"] = pd.to_datetime(df1["end_date"], errors="coerce")
-        df1["deaths"] = pd.to_numeric(df1["deaths"], errors="coerce")
-        df1["pi_deaths"] = pd.to_numeric(df1["pi_deaths"], errors="coerce").fillna(0.0)
-        df1 = df1[df1["end_date"] < pd.Timestamp("2020-01-04")].copy()
+    if not force and path.exists():
+        df_existing = pd.read_parquet(path)
+        if df_existing["year"].min() <= 2015:
+            return df_existing
 
-        r2 = requests.get(CDC_R8KW_URL, params={"$where": "`group`='By Week'", "$select": "state,end_date,total_deaths,pneumonia_deaths,influenza_deaths", "$limit": 30000}, timeout=45)
-        r2.raise_for_status()
-        df2 = pd.DataFrame(r2.json())
-        df2["end_date"] = pd.to_datetime(df2["end_date"], errors="coerce")
-        df2["deaths"] = pd.to_numeric(df2["total_deaths"], errors="coerce")
-        df2["pi_deaths"] = pd.to_numeric(df2["pneumonia_deaths"], errors="coerce").fillna(0.0) + pd.to_numeric(df2["influenza_deaths"], errors="coerce").fillna(0.0)
-        df2 = df2[["state", "end_date", "deaths", "pi_deaths"]].copy()
+    # 1. 2014 - 2019 Official Final NCHS State Weekly Deaths (3yf8-kanr)
+    r0 = requests.get(
+        CDC_3YF8_URL,
+        params={"$select": "jurisdiction_of_occurrence,weekendingdate,allcause", "$limit": 30000},
+        timeout=45,
+    )
+    r0.raise_for_status()
+    df0 = pd.DataFrame(r0.json()).rename(columns={"jurisdiction_of_occurrence": "state", "weekendingdate": "end_date", "allcause": "deaths"})
+    df0["end_date"] = pd.to_datetime(df0["end_date"], errors="coerce")
+    df0["deaths"] = pd.to_numeric(df0["deaths"], errors="coerce")
+    df0["pi_deaths"] = 0.0
+    df0 = df0[df0["end_date"] < pd.Timestamp("2020-01-01")].copy()
 
-        comb = pd.concat([df1[["state", "end_date", "deaths", "pi_deaths"]], df2], ignore_index=True)
-        comb = comb[comb["state"].isin(US_STATE_NAME_TO_CODE.keys())].dropna(subset=["end_date", "deaths"]).copy()
-        comb["state_code"] = comb["state"].map(US_STATE_NAME_TO_CODE)
-        comb["unit_id"] = "US-" + comb["state_code"]
-        thu = comb["end_date"] - pd.Timedelta(days=2)
-        iso = thu.dt.isocalendar()
-        comb["year"] = iso["year"].astype(int)
-        comb["week"] = iso["week"].astype(int)
-        comb["time_key"] = [f"{y:04d}-W{w:02d}" for y, w in zip(comb["year"], comb["week"])]
-        comb = comb.sort_values(["unit_id", "end_date"]).drop_duplicates(subset=["unit_id", "time_key"], keep="last").reset_index(drop=True)
-        max_dt = comb["end_date"].max()
-        prov_flags = np.zeros(len(comb), dtype=bool)
-        for _, idx_grp in comb.groupby("unit_id").groups.items():
-            sub_d = comb.loc[idx_grp, "deaths"].to_numpy(dtype=float)
-            sub_t = comb.loc[idx_grp, "end_date"].to_numpy()
-            med4 = pd.Series(sub_d).shift(1).rolling(4, min_periods=2).median().to_numpy(dtype=float)
-            for k_i, orig_i in enumerate(idx_grp):
-                age_days = (max_dt - pd.Timestamp(sub_t[k_i])).days
-                if age_days <= 21 or (age_days <= 45 and np.isfinite(med4[k_i]) and sub_d[k_i] < 0.78 * med4[k_i]):
-                    prov_flags[orig_i] = True
-        comb["is_provisional"] = prov_flags
-        comb["deaths_raw"] = comb["deaths"]
-        comb.loc[comb["is_provisional"], "deaths"] = np.nan
-        comb.to_parquet(path, index=False)
-    return pd.read_parquet(path)
+    # 2. 2020 - 2023 Official Final NCHS State Weekly Deaths (muzy-jte6)
+    r1 = requests.get(
+        CDC_MUZY_URL,
+        params={"$select": "jurisdiction_of_occurrence,week_ending_date,all_cause,influenza_and_pneumonia_j09_j18", "$limit": 25000},
+        timeout=45,
+    )
+    r1.raise_for_status()
+    df1 = pd.DataFrame(r1.json()).rename(columns={"jurisdiction_of_occurrence": "state", "week_ending_date": "end_date", "all_cause": "deaths", "influenza_and_pneumonia_j09_j18": "pi_deaths"})
+    df1["end_date"] = pd.to_datetime(df1["end_date"], errors="coerce")
+    df1["deaths"] = pd.to_numeric(df1["deaths"], errors="coerce")
+    df1["pi_deaths"] = pd.to_numeric(df1["pi_deaths"], errors="coerce").fillna(0.0)
+
+    # 3. 2020 - Present Continuously Updated Provisional NCHS State Weekly Deaths (r8kw-7aab)
+    r2 = requests.get(
+        CDC_R8KW_URL,
+        params={"$where": "`group`='By Week'", "$select": "state,end_date,total_deaths,pneumonia_deaths,influenza_deaths", "$limit": 35000},
+        timeout=45,
+    )
+    r2.raise_for_status()
+    df2 = pd.DataFrame(r2.json())
+    df2["end_date"] = pd.to_datetime(df2["end_date"], errors="coerce")
+    df2["deaths"] = pd.to_numeric(df2["total_deaths"], errors="coerce")
+    df2["pi_deaths"] = pd.to_numeric(df2["pneumonia_deaths"], errors="coerce").fillna(0.0) + pd.to_numeric(df2["influenza_deaths"], errors="coerce").fillna(0.0)
+    df2 = df2[["state", "end_date", "deaths", "pi_deaths"]].copy()
+
+    comb = pd.concat([df0[["state", "end_date", "deaths", "pi_deaths"]], df1[["state", "end_date", "deaths", "pi_deaths"]], df2], ignore_index=True)
+    comb = comb[comb["state"].isin(US_STATE_NAME_TO_CODE.keys())].dropna(subset=["end_date", "deaths"]).copy()
+    comb["state_code"] = comb["state"].map(US_STATE_NAME_TO_CODE)
+    comb["unit_id"] = "US-" + comb["state_code"]
+    thu = comb["end_date"] - pd.Timedelta(days=2)
+    iso = thu.dt.isocalendar()
+    comb["year"] = iso["year"].astype(int)
+    comb["week"] = iso["week"].astype(int)
+    comb["time_key"] = [f"{y:04d}-W{w:02d}" for y, w in zip(comb["year"], comb["week"])]
+    comb = comb.sort_values(["unit_id", "end_date"]).drop_duplicates(subset=["unit_id", "time_key"], keep="last").reset_index(drop=True)
+
+    max_dt = comb["end_date"].max()
+    prov_flags = np.zeros(len(comb), dtype=bool)
+    for _, idx_grp in comb.groupby("unit_id").groups.items():
+        sub_d = comb.loc[idx_grp, "deaths"].to_numpy(dtype=float)
+        sub_t = comb.loc[idx_grp, "end_date"].to_numpy()
+        med4 = pd.Series(sub_d).shift(1).rolling(4, min_periods=2).median().to_numpy(dtype=float)
+        for k_i, orig_i in enumerate(idx_grp):
+            age_days = (max_dt - pd.Timestamp(sub_t[k_i])).days
+            if age_days <= 21 or (age_days <= 45 and np.isfinite(med4[k_i]) and sub_d[k_i] < 0.78 * med4[k_i]):
+                prov_flags[orig_i] = True
+    comb["is_provisional"] = prov_flags
+    comb["deaths_raw"] = comb["deaths"]
+    comb.loc[comb["is_provisional"], "deaths"] = np.nan
+    comb.to_parquet(path, index=False)
+    return comb
+
+
+SPAIN_CCAA_META: Dict[str, Dict[str, Any]] = {
+    "ES-AN": {"momo_codes": {"01", "AN", "ES61"}, "name": "Andalucia", "nuts2": "ES61", "lat": 37.39, "lon": -5.98, "is_island": False},
+    "ES-AR": {"momo_codes": {"02", "AR", "ES24"}, "name": "Aragon", "nuts2": "ES24", "lat": 41.65, "lon": -0.89, "is_island": False},
+    "ES-AS": {"momo_codes": {"03", "AS", "ES12"}, "name": "Asturias", "nuts2": "ES12", "lat": 43.36, "lon": -5.85, "is_island": False},
+    "ES-IB": {"momo_codes": {"04", "IB", "ES53"}, "name": "Illes Balears", "nuts2": "ES53", "lat": 39.57, "lon": 2.65, "is_island": True},
+    "ES-CN": {"momo_codes": {"05", "CN", "ES70"}, "name": "Canarias", "nuts2": "ES70", "lat": 28.12, "lon": -15.43, "is_island": True},
+    "ES-CB": {"momo_codes": {"06", "CB", "ES13"}, "name": "Cantabria", "nuts2": "ES13", "lat": 43.46, "lon": -3.80, "is_island": False},
+    "ES-CL": {"momo_codes": {"07", "CL", "ES41"}, "name": "Castilla y Leon", "nuts2": "ES41", "lat": 41.65, "lon": -4.72, "is_island": False},
+    "ES-CM": {"momo_codes": {"08", "CM", "ES42"}, "name": "Castilla-La Mancha", "nuts2": "ES42", "lat": 39.86, "lon": -4.02, "is_island": False},
+    "ES-CT": {"momo_codes": {"09", "CT", "ES51"}, "name": "Cataluna", "nuts2": "ES51", "lat": 41.39, "lon": 2.17, "is_island": False},
+    "ES-VC": {"momo_codes": {"10", "VC", "ES52"}, "name": "Comunitat Valenciana", "nuts2": "ES52", "lat": 39.47, "lon": -0.38, "is_island": False},
+    "ES-EX": {"momo_codes": {"11", "EX", "ES43"}, "name": "Extremadura", "nuts2": "ES43", "lat": 38.88, "lon": -6.97, "is_island": False},
+    "ES-GA": {"momo_codes": {"12", "GA", "ES11"}, "name": "Galicia", "nuts2": "ES11", "lat": 42.88, "lon": -8.54, "is_island": False},
+    "ES-MD": {"momo_codes": {"13", "MD", "ES30"}, "name": "Comunidad de Madrid", "nuts2": "ES30", "lat": 40.42, "lon": -3.70, "is_island": False},
+    "ES-MC": {"momo_codes": {"14", "MC", "ES62"}, "name": "Region de Murcia", "nuts2": "ES62", "lat": 37.99, "lon": -1.13, "is_island": False},
+    "ES-NC": {"momo_codes": {"15", "NC", "ES22"}, "name": "Navarra", "nuts2": "ES22", "lat": 42.81, "lon": -1.64, "is_island": False},
+    "ES-PV": {"momo_codes": {"16", "PV", "ES21"}, "name": "Pais Vasco", "nuts2": "ES21", "lat": 43.26, "lon": -2.93, "is_island": False},
+    "ES-RI": {"momo_codes": {"17", "RI", "ES23"}, "name": "La Rioja", "nuts2": "ES23", "lat": 42.47, "lon": -2.45, "is_island": False},
+    "ES-CE": {"momo_codes": {"18", "CE", "ES63"}, "name": "Ceuta", "nuts2": "ES63", "lat": 35.89, "lon": -5.32, "is_island": False},
+    "ES-ML": {"momo_codes": {"19", "ML", "ES64"}, "name": "Melilla", "nuts2": "ES64", "lat": 35.29, "lon": -2.94, "is_island": False},
+}
+
+
+def fetch_spain_momo_daily(force: bool = False) -> pd.DataFrame:
+    """Stream-filter Spain's official daily-updated ISCIII MoMo mortality feed (Spain National + 19 Autonomous Communities,
+    all-age + elderly >= 65y, >= 75y, >= 85y, 2015 - present) via fast 1 MB byte-chunk pre-filtering with automated
+    provisional right-censoring detection."""
+    import csv as _csv
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "spain_momo_daily.parquet"
+    if path.exists() and not force:
+        return pd.read_parquet(path)
+
+    code_to_uid: Dict[str, str] = {}
+    name_to_uid: Dict[str, str] = {}
+    for uid, meta in SPAIN_CCAA_META.items():
+        for mc in meta["momo_codes"]:
+            code_to_uid[mc.upper()] = uid
+        name_to_uid[meta["name"].lower()[:8]] = uid
+
+    filtered_lines: List[str] = []
+    header_line: Optional[str] = None
+    with requests.get(SPAIN_MOMO_DAILY_URL, stream=True, timeout=(20, 300)) as resp:
+        resp.raise_for_status()
+        buf = b""
+        for chunk in resp.iter_content(chunk_size=1048576):
+            if not chunk:
+                continue
+            buf += chunk
+            parts = buf.split(b"\n")
+            buf = parts[-1]
+            for raw_ln in parts[:-1]:
+                ln = raw_ln.rstrip(b"\r")
+                if not ln:
+                    continue
+                if header_line is None:
+                    header_line = ln.decode("utf-8", errors="replace")
+                    continue
+                if b',"all",' in ln and (ln.startswith(b'"ccaa",') or ln.startswith(b'"nacional",')):
+                    filtered_lines.append(ln.decode("utf-8", errors="replace"))
+        if buf:
+            ln = buf.rstrip(b"\r")
+            if header_line is not None and b',"all",' in ln and (ln.startswith(b'"ccaa",') or ln.startswith(b'"nacional",')):
+                filtered_lines.append(ln.decode("utf-8", errors="replace"))
+
+    if not header_line or not filtered_lines:
+        return pd.DataFrame(columns=["unit_id", "date", "deaths_total", "deaths_65p", "deaths_75p", "deaths_85p", "is_provisional"])
+
+    header = [h.strip() for h in next(_csv.reader([header_line]))]
+    idx_amb = header.index("ambito")
+    idx_cod = header.index("cod_ambito") if "cod_ambito" in header else -1
+    idx_ine = header.index("cod_ine_ambito") if "cod_ine_ambito" in header else -1
+    idx_nom = header.index("nombre_ambito") if "nombre_ambito" in header else -1
+    idx_sex = header.index("cod_sexo")
+    idx_age = header.index("cod_gedad")
+    idx_dt = header.index("fecha_defuncion")
+    idx_obs = header.index("defunciones_observadas")
+
+    rows: List[Tuple[str, str, str, float]] = []
+    valid_ages = {"all", "+65", "+75", "+85", "edad_65_mas", "edad_75_mas", "edad_85_mas", "65_74", "75_84"}
+    for r in _csv.reader(filtered_lines):
+        if len(r) <= idx_obs:
+            continue
+        amb = r[idx_amb].strip().lower()
+        if amb not in ("nacional", "ccaa"):
+            continue
+        if r[idx_sex].strip().lower() != "all":
+            continue
+        dt_s = r[idx_dt].strip()
+        if dt_s < "2015-01-01":
+            continue
+        age_c = r[idx_age].strip().lower().replace("-", "_")
+        if age_c not in valid_ages:
+            continue
+        obs_s = r[idx_obs].strip()
+        if not obs_s:
+            continue
+        try:
+            obs_v = float(obs_s)
+        except ValueError:
+            continue
+
+        if amb == "nacional":
+            uid = "ES-NAT"
+        else:
+            c1 = r[idx_ine].strip().upper().zfill(2) if (idx_ine >= 0 and r[idx_ine].strip().isdigit()) else (r[idx_ine].strip().upper() if idx_ine >= 0 else "")
+            c2 = r[idx_cod].strip().upper() if idx_cod >= 0 else ""
+            uid = code_to_uid.get(c1) or code_to_uid.get(c2) or ""
+            if not uid and idx_nom >= 0:
+                nm = r[idx_nom].strip().lower()
+                for prefix, cand in name_to_uid.items():
+                    if prefix in nm:
+                        uid = cand
+                        break
+            if not uid:
+                continue
+        rows.append((uid, dt_s, age_c, obs_v))
+
+    df = pd.DataFrame(rows, columns=["unit_id", "date", "age_group", "deaths"])
+    if df.empty:
+        return df
+    piv = df.pivot_table(index=["unit_id", "date"], columns="age_group", values="deaths", aggfunc="last").reset_index()
+    piv["deaths_total"] = piv.get("all", np.nan)
+    if "+65" in piv.columns:
+        piv["deaths_65p"] = piv["+65"]
+    elif "edad_65_mas" in piv.columns:
+        piv["deaths_65p"] = piv["edad_65_mas"]
+    elif all(k in piv.columns for k in ("65_74", "75_84", "+85")):
+        piv["deaths_65p"] = piv[["65_74", "75_84", "+85"]].sum(axis=1, min_count=2)
+    else:
+        piv["deaths_65p"] = np.nan
+
+    if "+75" in piv.columns:
+        piv["deaths_75p"] = piv["+75"]
+    elif "edad_75_mas" in piv.columns:
+        piv["deaths_75p"] = piv["edad_75_mas"]
+    elif all(k in piv.columns for k in ("75_84", "+85")):
+        piv["deaths_75p"] = piv[["75_84", "+85"]].sum(axis=1, min_count=2)
+    else:
+        piv["deaths_75p"] = np.nan
+
+    piv["deaths_85p"] = piv["+85"] if "+85" in piv.columns else piv.get("edad_85_mas", np.nan)
+    out = piv[["unit_id", "date", "deaths_total", "deaths_65p", "deaths_75p", "deaths_85p"]].sort_values(["unit_id", "date"]).reset_index(drop=True)
+
+    # Automated right-censoring detection on trailing provisional civil-registry days
+    max_d = pd.to_datetime(out["date"]).max()
+    prov = np.zeros(len(out), dtype=bool)
+    for _, idx_grp in out.groupby("unit_id").groups.items():
+        sub_d = out.loc[idx_grp, "deaths_total"].to_numpy(dtype=float)
+        sub_t = pd.to_datetime(out.loc[idx_grp, "date"]).to_numpy()
+        med14 = pd.Series(sub_d).shift(1).rolling(14, min_periods=5).median().to_numpy(dtype=float)
+        for k_i, orig_i in enumerate(idx_grp):
+            age_days = (max_d - pd.Timestamp(sub_t[k_i])).days
+            if age_days <= 3 or (age_days <= 14 and np.isfinite(med14[k_i]) and sub_d[k_i] < 0.78 * med14[k_i]):
+                prov[orig_i] = True
+    out["is_provisional"] = prov
+    out["deaths_raw_total"] = out["deaths_total"]
+    out.loc[out["is_provisional"], ["deaths_total", "deaths_65p", "deaths_75p", "deaths_85p"]] = np.nan
+    out.to_parquet(path, index=False)
+    return out
+
+
+FRANCE_INSEE_DAILY_URL = "https://api.insee.fr/melodi/file/DS_EC_DECES/DS_EC_DECES_CSV_FR"
+
+FRANCE_INSEE_REG_META: Dict[str, Dict[str, Any]] = {
+    "FR-11": {"insee": "11", "name": "Ile-de-France", "nuts2": "FR10", "lat": 48.86, "lon": 2.35, "is_island": False},
+    "FR-24": {"insee": "24", "name": "Centre-Val de Loire", "nuts2": "FRB0", "lat": 47.39, "lon": 0.69, "is_island": False},
+    "FR-27": {"insee": "27", "name": "Bourgogne-Franche-Comte", "nuts2": "FRC1", "lat": 47.32, "lon": 5.04, "is_island": False},
+    "FR-28": {"insee": "28", "name": "Normandie", "nuts2": "FRD2", "lat": 49.44, "lon": 1.10, "is_island": False},
+    "FR-32": {"insee": "32", "name": "Hauts-de-France", "nuts2": "FRE1", "lat": 50.63, "lon": 3.06, "is_island": False},
+    "FR-44": {"insee": "44", "name": "Grand Est", "nuts2": "FRF1", "lat": 48.57, "lon": 7.75, "is_island": False},
+    "FR-52": {"insee": "52", "name": "Pays de la Loire", "nuts2": "FRG0", "lat": 47.22, "lon": -1.55, "is_island": False},
+    "FR-53": {"insee": "53", "name": "Bretagne", "nuts2": "FRH0", "lat": 48.11, "lon": -1.68, "is_island": False},
+    "FR-75": {"insee": "75", "name": "Nouvelle-Aquitaine", "nuts2": "FRI1", "lat": 44.84, "lon": -0.58, "is_island": False},
+    "FR-76": {"insee": "76", "name": "Occitanie", "nuts2": "FRJ2", "lat": 43.60, "lon": 1.44, "is_island": False},
+    "FR-84": {"insee": "84", "name": "Auvergne-Rhone-Alpes", "nuts2": "FRK2", "lat": 45.76, "lon": 4.84, "is_island": False},
+    "FR-93": {"insee": "93", "name": "Provence-Alpes-Cote d'Azur", "nuts2": "FRL0", "lat": 43.30, "lon": 5.37, "is_island": False},
+    "FR-94": {"insee": "94", "name": "Corse", "nuts2": "FRM0", "lat": 41.92, "lon": 8.74, "is_island": True},
+}
+
+
+def fetch_france_insee_daily(force: bool = False) -> pd.DataFrame:
+    """Fetch France's official INSEE Melodi civil-registration daily mortality archive (France National + 13 Metropolitan Regions,
+    All-Age, >= 65y, >= 75y, >= 85y, zero-key public API)."""
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "france_insee_daily.parquet"
+    if path.exists() and not force:
+        return pd.read_parquet(path)
+
+    insee_to_uid = {m["insee"]: uid for uid, m in FRANCE_INSEE_REG_META.items()}
+    r = requests.get(FRANCE_INSEE_DAILY_URL, timeout=60)
+    r.raise_for_status()
+    zf = zipfile.ZipFile(io.BytesIO(r.content))
+    data_name = [n for n in zf.namelist() if "data" in n.lower()][0]
+
+    rows: List[Tuple[str, str, str, float]] = []
+    valid_ages = {"_T", "Y65T74", "Y75T84", "Y_GE85"}
+    with zf.open(data_name) as f:
+        header = [h.strip('"') for h in f.readline().decode("utf-8", errors="replace").strip().split(";")]
+        idx_age = header.index("AGE")
+        idx_place = header.index("DTH_PLACE")
+        idx_meas = header.index("EC_MEASURE")
+        idx_freq = header.index("FREQ")
+        idx_geo = header.index("GEO")
+        idx_obj = header.index("GEO_OBJECT")
+        idx_sex = header.index("SEX")
+        idx_tp = header.index("TIME_PERIOD")
+        idx_val = header.index("OBS_VALUE")
+
+        for raw in f:
+            if b';"D";' not in raw:
+                continue
+            parts = [p.strip('"') for p in raw.decode("utf-8", errors="replace").strip().split(";")]
+            if len(parts) <= idx_val:
+                continue
+            if parts[idx_freq] != "D" or parts[idx_meas] != "DTH" or parts[idx_sex] != "_T" or parts[idx_place] != "_T":
+                continue
+            age_c = parts[idx_age]
+            if age_c not in valid_ages:
+                continue
+            g_obj = parts[idx_obj]
+            if g_obj == "FRANCE":
+                uid = "FR-NAT"
+            elif g_obj == "REG" and parts[idx_geo] in insee_to_uid:
+                uid = insee_to_uid[parts[idx_geo]]
+            else:
+                continue
+            try:
+                val = float(parts[idx_val])
+            except ValueError:
+                continue
+            rows.append((uid, parts[idx_tp], age_c, val))
+
+    df = pd.DataFrame(rows, columns=["unit_id", "date", "age_group", "deaths"])
+    if df.empty:
+        return df
+    piv = df.pivot_table(index=["unit_id", "date"], columns="age_group", values="deaths", aggfunc="last").reset_index()
+    piv["deaths_total"] = piv.get("_T", np.nan)
+    piv["deaths_85p"] = piv.get("Y_GE85", np.nan)
+    piv["deaths_75p"] = piv[["Y75T84", "Y_GE85"]].sum(axis=1, min_count=2) if all(k in piv.columns for k in ("Y75T84", "Y_GE85")) else np.nan
+    piv["deaths_65p"] = piv[["Y65T74", "Y75T84", "Y_GE85"]].sum(axis=1, min_count=2) if all(k in piv.columns for k in ("Y65T74", "Y75T84", "Y_GE85")) else np.nan
+    out = piv[["unit_id", "date", "deaths_total", "deaths_65p", "deaths_75p", "deaths_85p"]].sort_values(["unit_id", "date"]).reset_index(drop=True)
+    out["is_provisional"] = False
+    out.to_parquet(path, index=False)
+    return out
 
 
 def fetch_worldbank_demography(force: bool = False) -> Dict[str, Dict[str, float]]:

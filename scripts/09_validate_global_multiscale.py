@@ -28,6 +28,10 @@ def main() -> None:
     print("  Global ECMWF IFS NWP Leads:", res["tier3a_global_nwp_and_ensemble"]["by_lead"])
     print("  Global 51m Ensemble Spread:", res["tier3a_global_nwp_and_ensemble"]["ecmwf_51m_ensemble"])
     print("  Global Methodological Ablation:", res["global_methodological_ablation"])
+    print("  Spain MoMo Daily (19 CCAA):", {k: v for k, v in res["tier3b_spain_momo_daily_19"].items() if k != "per_ccaa_19"})
+    print("  France INSEE Daily (13 Regions):", {k: v for k, v in res["tier3b_france_insee_daily_13"].items() if k != "per_region_13"})
+    print("  5-Cycle Global Self-Improvement:", res["self_improvement_5_cycles_global"])
+    print("  Live Forecast Ledger Verification:", res["live_forecast_ledger_verification"])
     print(f"  Global Thermal Adaptation Law R^2 = {res['empirical_rr_and_adaptation_law']['r2_mmt_vs_warm_climate']} (n={res['empirical_rr_and_adaptation_law']['n_regions_adaptation_law']})")
 
 
