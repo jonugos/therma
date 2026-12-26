@@ -1,0 +1,4 @@
+"""THERMA - Thermal Hazard & Excess-Risk Mortality Architecture (v1.0.0)."""
+
+__version__ = "1.0.0"
+__author__ = "João Rocha Gomes"

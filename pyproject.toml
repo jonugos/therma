@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "therma"
+version = "1.0.0"
+description = "THERMA - Thermal Hazard & Excess-Risk Mortality Architecture: open-source global, continental sub-national, and clinical heat-mortality early-warning platform."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "João Rocha Gomes"},
+]
+
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.12",
+    "pyarrow>=15.0",
+    "shapely>=2.0",
+    "topojson>=1.9",
+    "scikit-learn>=1.4",
+    "lightgbm>=4.2",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "requests>=2.31",
+    "matplotlib>=3.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/jonugos/therma"
+Repository = "https://github.com/jonugos/therma"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

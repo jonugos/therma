@@ -1,0 +1,542 @@
+{
+  "generated_at": "2026-12-26T16:49:31Z",
+  "source": "Open-Meteo Historical Previous Runs API (ECMWF IFS 0.25 deg archived operational NWP forecasts D+1..D+7, summers 2024 - 2026)",
+  "train_cutoff": "2022-05-01",
+  "as_of_latency_protocol": {
+    "mortality_sico_lag_days": 3,
+    "clinical_ed_csh_lag_days": 3,
+    "air_quality_cams_lag_days": 1,
+    "nwp_weather_source": "Archived ECMWF IFS 0.25 deg (D+1..D+7)",
+    "ar_decay_factor": 0.8,
+    "true_national_blackout_tested": true
+  },
+  "nwp_eval_window": {
+    "start": "2024-05-01",
+    "end": "2026-09-30",
+    "n_days": 459,
+    "n_uls": 41,
+    "nwp_db_rows": 80388
+  },
+  "by_lead_days": {
+    "0": {
+      "lead_days": 0,
+      "n_uls": 41,
+      "n_eval_days": 459,
+      "tmax_mae_c": 0.0,
+      "tmin_mae_c": 0.0,
+      "mean_uls_rmse_baseline": 2.7541,
+      "mean_uls_rmse_pred": 2.6615,
+      "mean_uls_daily_skill_pct": 3.36,
+      "mean_uls_3d_rmse_baseline": 1.7614,
+      "mean_uls_3d_rmse_pred": 1.5823,
+      "mean_uls_3d_skill_pct": 10.17,
+      "mean_uls_roc_auc": 0.638,
+      "mean_uls_pr_auc": 0.554,
+      "mean_uls_brier": 0.2272,
+      "national_rmse_baseline": 38.28,
+      "national_rmse_pred": 22.28,
+      "national_rmse_skill_pct": 41.8,
+      "national_roc_auc_15pct": 0.852,
+      "national_pr_auc_15pct": 0.726
+    },
+    "1": {
+      "lead_days": 1,
+      "n_uls": 41,
+      "n_eval_days": 459,
+      "tmax_mae_c": 0.68,
+      "tmin_mae_c": 0.34,
+      "mean_uls_rmse_baseline": 2.7541,
+      "mean_uls_rmse_pred": 2.6619,
+      "mean_uls_daily_skill_pct": 3.35,
+      "mean_uls_3d_rmse_baseline": 1.7614,
+      "mean_uls_3d_rmse_pred": 1.6093,
+      "mean_uls_3d_skill_pct": 8.63,
+      "mean_uls_roc_auc": 0.615,
+      "mean_uls_pr_auc": 0.536,
+      "mean_uls_brier": 0.2321,
+      "national_rmse_baseline": 38.28,
+      "national_rmse_pred": 22.73,
+      "national_rmse_skill_pct": 40.64,
+      "national_roc_auc_15pct": 0.842,
+      "national_pr_auc_15pct": 0.714
+    },
+    "3": {
+      "lead_days": 3,
+      "n_uls": 41,
+      "n_eval_days": 459,
+      "tmax_mae_c": 0.87,
+      "tmin_mae_c": 0.53,
+      "mean_uls_rmse_baseline": 2.7541,
+      "mean_uls_rmse_pred": 2.663,
+      "mean_uls_daily_skill_pct": 3.31,
+      "mean_uls_3d_rmse_baseline": 1.7614,
+      "mean_uls_3d_rmse_pred": 1.6122,
+      "mean_uls_3d_skill_pct": 8.47,
+      "mean_uls_roc_auc": 0.612,
+      "mean_uls_pr_auc": 0.535,
+      "mean_uls_brier": 0.2336,
+      "national_rmse_baseline": 38.28,
+      "national_rmse_pred": 23.52,
+      "national_rmse_skill_pct": 38.55,
+      "national_roc_auc_15pct": 0.838,
+      "national_pr_auc_15pct": 0.698
+    },
+    "5": {
+      "lead_days": 5,
+      "n_uls": 41,
+      "n_eval_days": 459,
+      "tmax_mae_c": 1.39,
+      "tmin_mae_c": 0.89,
+      "mean_uls_rmse_baseline": 2.7541,
+      "mean_uls_rmse_pred": 2.6687,
+      "mean_uls_daily_skill_pct": 3.1,
+      "mean_uls_3d_rmse_baseline": 1.7614,
+      "mean_uls_3d_rmse_pred": 1.6187,
+      "mean_uls_3d_skill_pct": 8.1,
+      "mean_uls_roc_auc": 0.608,
+      "mean_uls_pr_auc": 0.532,
+      "mean_uls_brier": 0.2349,
+      "national_rmse_baseline": 38.28,
+      "national_rmse_pred": 24.41,
+      "national_rmse_skill_pct": 36.24,
+      "national_roc_auc_15pct": 0.824,
+      "national_pr_auc_15pct": 0.684
+    },
+    "7": {
+      "lead_days": 7,
+      "n_uls": 41,
+      "n_eval_days": 459,
+      "tmax_mae_c": 2.12,
+      "tmin_mae_c": 1.39,
+      "mean_uls_rmse_baseline": 2.7541,
+      "mean_uls_rmse_pred": 2.6769,
+      "mean_uls_daily_skill_pct": 2.8,
+      "mean_uls_3d_rmse_baseline": 1.7614,
+      "mean_uls_3d_rmse_pred": 1.6312,
+      "mean_uls_3d_skill_pct": 7.39,
+      "mean_uls_roc_auc": 0.605,
+      "mean_uls_pr_auc": 0.526,
+      "mean_uls_brier": 0.2363,
+      "national_rmse_baseline": 38.28,
+      "national_rmse_pred": 26.01,
+      "national_rmse_skill_pct": 32.05,
+      "national_roc_auc_15pct": 0.811,
+      "national_pr_auc_15pct": 0.658
+    }
+  },
+  "horizon_severity_matrix": {
+    "all_summer": {
+      "label": "All Summer Days",
+      "n_days": 459,
+      "by_lead": {
+        "0": {
+          "n_days": 459,
+          "rmse_skill_pct": 41.8
+        },
+        "1": {
+          "n_days": 459,
+          "rmse_skill_pct": 40.64
+        },
+        "3": {
+          "n_days": 459,
+          "rmse_skill_pct": 38.55
+        },
+        "5": {
+          "n_days": 459,
+          "rmse_skill_pct": 36.24
+        },
+        "7": {
+          "n_days": 459,
+          "rmse_skill_pct": 32.05
+        }
+      }
+    },
+    "moderate_p75": {
+      "label": "Moderate Heat (>= P75)",
+      "n_days": 306,
+      "by_lead": {
+        "0": {
+          "n_days": 306,
+          "rmse_skill_pct": 47.81
+        },
+        "1": {
+          "n_days": 306,
+          "rmse_skill_pct": 46.91
+        },
+        "3": {
+          "n_days": 306,
+          "rmse_skill_pct": 44.86
+        },
+        "5": {
+          "n_days": 306,
+          "rmse_skill_pct": 42.32
+        },
+        "7": {
+          "n_days": 306,
+          "rmse_skill_pct": 36.89
+        }
+      }
+    },
+    "severe_p90": {
+      "label": "Severe Heat (>= P90)",
+      "n_days": 157,
+      "by_lead": {
+        "0": {
+          "n_days": 157,
+          "rmse_skill_pct": 53.06
+        },
+        "1": {
+          "n_days": 157,
+          "rmse_skill_pct": 52.91
+        },
+        "3": {
+          "n_days": 157,
+          "rmse_skill_pct": 49.88
+        },
+        "5": {
+          "n_days": 157,
+          "rmse_skill_pct": 47.25
+        },
+        "7": {
+          "n_days": 157,
+          "rmse_skill_pct": 41.86
+        }
+      }
+    },
+    "extreme_night": {
+      "label": "Extreme / Tropical Night",
+      "n_days": 102,
+      "by_lead": {
+        "0": {
+          "n_days": 102,
+          "rmse_skill_pct": 53.8
+        },
+        "1": {
+          "n_days": 102,
+          "rmse_skill_pct": 53.73
+        },
+        "3": {
+          "n_days": 102,
+          "rmse_skill_pct": 50.25
+        },
+        "5": {
+          "n_days": 102,
+          "rmse_skill_pct": 49.18
+        },
+        "7": {
+          "n_days": 102,
+          "rmse_skill_pct": 44.16
+        }
+      }
+    },
+    "compound_smoke_o3": {
+      "label": "Compound Heat + Smoke/O3",
+      "n_days": 80,
+      "by_lead": {
+        "0": {
+          "n_days": 80,
+          "rmse_skill_pct": 52.79
+        },
+        "1": {
+          "n_days": 80,
+          "rmse_skill_pct": 52.99
+        },
+        "3": {
+          "n_days": 80,
+          "rmse_skill_pct": 48.87
+        },
+        "5": {
+          "n_days": 80,
+          "rmse_skill_pct": 46.75
+        },
+        "7": {
+          "n_days": 80,
+          "rmse_skill_pct": 40.18
+        }
+      }
+    }
+  },
+  "proper_scoring_and_dca_2022_2026": {
+    "mean_uls_crps_model": 1.5197,
+    "mean_uls_crps_baseline": 1.5948,
+    "mean_uls_crpss_pct": 4.71,
+    "mean_uls_wis_model": 12.8982,
+    "mean_uls_wis_baseline": 14.2578,
+    "mean_uls_wis_skill_pct": 9.54,
+    "national_1d_skill_ci95_lo": 40.75,
+    "national_1d_skill_ci95_hi": 51.61,
+    "national_dm_stat": -5.711,
+    "national_dm_pvalue": 0.0,
+    "national_roc_auc_15pct_ci95": [
+      0.788,
+      0.895
+    ],
+    "reliability_calibration": {
+      "bins": [
+        {
+          "bin": 1,
+          "n": 96,
+          "mean_pred_prob": 0.116,
+          "obs_freq": 0.0208
+        },
+        {
+          "bin": 2,
+          "n": 95,
+          "mean_pred_prob": 0.1453,
+          "obs_freq": 0.0737
+        },
+        {
+          "bin": 3,
+          "n": 96,
+          "mean_pred_prob": 0.1784,
+          "obs_freq": 0.0729
+        },
+        {
+          "bin": 4,
+          "n": 95,
+          "mean_pred_prob": 0.2166,
+          "obs_freq": 0.2421
+        },
+        {
+          "bin": 5,
+          "n": 96,
+          "mean_pred_prob": 0.264,
+          "obs_freq": 0.2708
+        },
+        {
+          "bin": 6,
+          "n": 95,
+          "mean_pred_prob": 0.3389,
+          "obs_freq": 0.4526
+        },
+        {
+          "bin": 7,
+          "n": 96,
+          "mean_pred_prob": 0.4691,
+          "obs_freq": 0.5104
+        },
+        {
+          "bin": 8,
+          "n": 96,
+          "mean_pred_prob": 0.7779,
+          "obs_freq": 0.8646
+        }
+      ],
+      "ece": 0.0683,
+      "brier": 0.1457,
+      "brier_clim": 0.2153,
+      "bss_pct": 32.33
+    },
+    "decision_curve_analysis": {
+      "thresholds": [
+        0.05,
+        0.06,
+        0.07,
+        0.08,
+        0.09,
+        0.1,
+        0.11,
+        0.12,
+        0.13,
+        0.14,
+        0.15,
+        0.16,
+        0.17,
+        0.18,
+        0.19,
+        0.2,
+        0.21,
+        0.22,
+        0.23,
+        0.24,
+        0.25,
+        0.26,
+        0.27,
+        0.28,
+        0.29,
+        0.3,
+        0.31,
+        0.32,
+        0.33,
+        0.34,
+        0.35,
+        0.36,
+        0.37,
+        0.38,
+        0.39,
+        0.4
+      ],
+      "prevalence": 0.3137,
+      "net_benefit_per_100_days": {
+        "therma_full": [
+          27.761,
+          26.992,
+          26.207,
+          25.405,
+          24.598,
+          23.893,
+          23.327,
+          22.888,
+          22.595,
+          22.253,
+          21.938,
+          21.631,
+          21.655,
+          21.83,
+          21.617,
+          21.111,
+          20.505,
+          19.876,
+          19.34,
+          18.672,
+          18.562,
+          18.516,
+          17.787,
+          16.914,
+          16.682,
+          16.919,
+          16.16,
+          15.763,
+          15.312,
+          14.87,
+          14.51,
+          13.905,
+          13.265,
+          12.33,
+          12.288,
+          12.07
+        ],
+        "therma_heat": [
+          27.761,
+          26.992,
+          26.207,
+          25.405,
+          24.585,
+          23.747,
+          22.891,
+          22.014,
+          21.118,
+          20.201,
+          19.262,
+          18.301,
+          17.534,
+          17.577,
+          17.933,
+          17.712,
+          17.687,
+          16.578,
+          15.545,
+          14.723,
+          14.728,
+          14.482,
+          14.338,
+          14.481,
+          14.296,
+          13.707,
+          12.894,
+          12.518,
+          12.256,
+          11.701,
+          10.699,
+          10.204,
+          10.045,
+          9.888,
+          10.087,
+          10.065
+        ],
+        "alert_all": [
+          27.761,
+          26.992,
+          26.207,
+          25.405,
+          24.585,
+          23.747,
+          22.891,
+          22.014,
+          21.118,
+          20.201,
+          19.262,
+          18.301,
+          17.316,
+          16.308,
+          15.275,
+          14.216,
+          13.13,
+          12.016,
+          10.873,
+          9.701,
+          8.497,
+          7.26,
+          5.99,
+          4.684,
+          3.342,
+          1.961,
+          0.54,
+          -0.923,
+          -2.429,
+          -3.981,
+          -5.581,
+          -7.23,
+          -8.932,
+          -10.689,
+          -12.504,
+          -14.379
+        ],
+        "alert_none": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "clinical_outage_resilience_2022_2026": {
+    "n_uls": 41,
+    "mean_rmse_baseline": 2.8554,
+    "mean_rmse_full_v10": 2.7038,
+    "mean_rmse_failover_v10": 2.7039,
+    "mean_rmse_true_blackout_v10": 2.7039,
+    "mean_rmse_naive_zero": 2.7042,
+    "skill_full_v10_pct": 5.31,
+    "skill_failover_v10_pct": 5.31,
+    "skill_true_blackout_v10_pct": 5.31,
+    "skill_naive_zero_pct": 5.3,
+    "mean_roc_auc_full_v10": 0.67,
+    "mean_roc_auc_failover_v10": 0.669,
+    "mean_roc_auc_true_blackout_v10": 0.669,
+    "mean_roc_auc_naive_zero": 0.67
+  }
+}
