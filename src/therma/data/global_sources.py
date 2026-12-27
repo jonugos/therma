@@ -292,6 +292,29 @@ def build_population_weighted_urban_anchors(
             "top_cities": [a["city"] for a in anchors[:4]], "anchors": anchors,
         }
 
+    # Include open weekly tropical overseas jurisdictions missing separate world_countries.geojson polygons
+    extra_tropical = {
+        "GLP": {"name": "Guadeloupe", "iso2": "GP", "continent": "North America", "lat": 16.241, "lon": -61.533, "pop": 400000.0},
+        "GUF": {"name": "French Guiana", "iso2": "GF", "continent": "South America", "lat": 4.937, "lon": -52.326, "pop": 295000.0},
+        "MTQ": {"name": "Martinique", "iso2": "MQ", "continent": "North America", "lat": 14.616, "lon": -61.059, "pop": 365000.0},
+        "MYT": {"name": "Mayotte", "iso2": "YT", "continent": "Africa", "lat": -12.780, "lon": 45.228, "pop": 310000.0},
+        "REU": {"name": "Reunion", "iso2": "RE", "continent": "Africa", "lat": -20.882, "lon": 55.450, "pop": 875000.0},
+    }
+    for iso3_e, em in extra_tropical.items():
+        if iso3_e in world_meta:
+            continue
+        m = match_urban_station(em["lat"], em["lon"], 50.0, stations_df, country_iso2=None, max_km=350.0)
+        if m is None:
+            continue
+        sid, d_km, st_elev = m
+        world_meta[iso3_e] = {
+            "id": iso3_e, "iso2": em["iso2"], "name": em["name"], "continent": em["continent"],
+            "lat": em["lat"], "lon": em["lon"],
+            "weighted_metro_pop": em["pop"],
+            "top_cities": [em["name"]],
+            "anchors": [{"city": em["name"], "lat": em["lat"], "lon": em["lon"], "elev_m": 50.0, "population": em["pop"], "station_id": sid, "station_dist_km": round(d_km, 1), "station_elev_m": round(st_elev, 1), "weight": 1.0}],
+        }
+
     us_meta: Dict[str, Dict[str, Any]] = {}
     us_cities = cities_df[cities_df["country_iso2"] == "US"].copy()
     pr_cities = cities_df[cities_df["country_iso2"] == "PR"].copy()
@@ -1568,6 +1591,127 @@ def fetch_noaa_gfsmex_hindcasts() -> pd.DataFrame:
     """Load archived operational NOAA NCEP GFS-MEX 00 UTC hindcasts (15 US airport WMO hubs, D+1..D+7, 2023 - 2026)."""
     path = GLOBAL_CACHE_DIR / "noaa_gfsmex_archived_nwp.parquet"
     return pd.read_parquet(path) if path.exists() else pd.DataFrame()
+
+
+def fetch_noaa_gfs025_na63_hindcasts() -> pd.DataFrame:
+    """Load archived operational NOAA NCEP GFS 0.25 deg Previous Runs across all 63 North American jurisdictions (2024 - 2026)."""
+    path = GLOBAL_CACHE_DIR / "noaa_gfs025_na63_hindcasts.parquet"
+    return pd.read_parquet(path) if path.exists() else pd.DataFrame()
+
+
+def _fetch_openmeteo_prev_runs_batch(
+    targets: List[Tuple[str, float, float]],
+    model_name: str,
+    windows: List[Tuple[str, str]],
+    batch_size: int = 8,
+    sleep_s: float = 3.0,
+) -> pd.DataFrame:
+    """Fetch archived Previous Runs (D+1, D+3, D+5, D+7) from historical-forecast-api.open-meteo.com."""
+    leads = [1, 3, 5, 7]
+    hourly_vars = ",".join(f"temperature_2m_previous_day{k}" for k in leads)
+    rows: List[Tuple[Any, ...]] = []
+    for win_s, win_e in windows:
+        for i in range(0, len(targets), batch_size):
+            chunk = targets[i : i + batch_size]
+            lats = ",".join(f"{lat:.3f}" for _, lat, _ in chunk)
+            lons = ",".join(f"{lon:.3f}" for _, _, lon in chunk)
+            url = (
+                f"{OPENMETEO_PREVIOUS_RUNS_URL}?latitude={lats}&longitude={lons}"
+                f"&models={model_name}&hourly={hourly_vars}"
+                f"&start_date={win_s}&end_date={win_e}&timezone=UTC"
+            )
+            payload = None
+            for attempt in range(3):
+                try:
+                    r = requests.get(url, timeout=40)
+                    if r.status_code == 429:
+                        if attempt < 2:
+                            logger.warning("%s Previous Runs 429; waiting 62s...", model_name)
+                            time.sleep(62)
+                            continue
+                        break
+                    r.raise_for_status()
+                    payload = r.json()
+                    break
+                except requests.exceptions.RequestException:
+                    time.sleep(4)
+            if payload is None:
+                continue
+            items = payload if isinstance(payload, list) else [payload]
+            for (uid, _, _), loc in zip(chunk, items):
+                hr = loc.get("hourly") or {}
+                times = hr.get("time") or []
+                if not times:
+                    continue
+                dates = [str(t)[:10] for t in times]
+                for k in leads:
+                    vals = hr.get(f"temperature_2m_previous_day{k}")
+                    if not vals:
+                        continue
+                    tmp = pd.DataFrame({"date": dates, "t": pd.to_numeric(vals, errors="coerce")})
+                    for d_str, g in tmp.groupby("date", sort=True):
+                        tv = g["t"].dropna()
+                        if len(tv) < 12:
+                            continue
+                        rows.append((uid, d_str, int(k), round(float(tv.min()), 2), round(float(tv.max()), 2), round(float(tv.mean()), 2)))
+            time.sleep(sleep_s)
+    if not rows:
+        return pd.DataFrame(columns=["unit_id", "date", "lead_days", "tmin_c", "tmax_c", "tmean_c"])
+    return pd.DataFrame(rows, columns=["unit_id", "date", "lead_days", "tmin_c", "tmax_c", "tmean_c"]).drop_duplicates(["unit_id", "date", "lead_days"]).reset_index(drop=True)
+
+
+def expand_dual_continent_nwp_hindcasts(na_centroids: Dict[str, Tuple[float, float]]) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Incrementally expand archived NWP hindcasts (2024 - 2026 summers) to all 48 European daily regions (ECMWF IFS 0.25 deg)
+    and all 63 North American jurisdictions (NOAA NCEP GFS 0.25 deg)."""
+    _ensure_dirs()
+    windows = [("2024-04-15", "2024-09-30"), ("2025-04-15", "2025-09-30"), ("2026-04-15", "2026-09-30")]
+
+    # 1. Europe Daily 48 (ECMWF IFS 0.25 deg)
+    eu_p = GLOBAL_CACHE_DIR / "global_ecmwf_hindcasts.parquet"
+    eu_ex = pd.read_parquet(eu_p) if eu_p.exists() else pd.DataFrame()
+    eu_have = {uid for uid, grp in eu_ex.groupby("unit_id") if len(grp) >= 1500} if not eu_ex.empty else set()
+    eu_all: List[Tuple[str, float, float, str, str]] = []
+    for uid, m in sorted(GERMANY_BUNDESLAND_META.items()):
+        eu_all.append((uid, float(m["lat"]), float(m["lon"]), "DEU", m["name"]))
+    for uid, m in sorted(SPAIN_CCAA_META.items()):
+        eu_all.append((uid, float(m["lat"]), float(m["lon"]), "ESP", m["name"]))
+    for uid, m in sorted(FRANCE_INSEE_REG_META.items()):
+        eu_all.append((uid, float(m["lat"]), float(m["lon"]), "FRA", m["name"]))
+    eu_miss = [(u, la, lo) for (u, la, lo, _, _) in eu_all if u not in eu_have]
+    eu_meta_map = {u: (iso3, nm) for (u, _, _, iso3, nm) in eu_all}
+    if eu_miss:
+        logger.info("Fetching ECMWF IFS 0.25 deg archived hindcasts for %d / 48 European daily regions...", len(eu_miss))
+        df_new = _fetch_openmeteo_prev_runs_batch(eu_miss, "ecmwf_ifs025", windows, batch_size=7, sleep_s=2.8)
+        if not df_new.empty:
+            df_new["iso3"] = df_new["unit_id"].map(lambda u: eu_meta_map.get(u, ("EUR", u))[0])
+            df_new["city"] = df_new["unit_id"].map(lambda u: eu_meta_map.get(u, ("EUR", u))[1])
+            df_new["continent"] = "Europe"
+            df_new["hemisphere"] = "Boreal"
+            cols = ["unit_id", "iso3", "city", "continent", "hemisphere", "date", "lead_days", "tmin_c", "tmax_c", "tmean_c"]
+            eu_comb = pd.concat([eu_ex, df_new[cols]], ignore_index=True) if not eu_ex.empty else df_new[cols]
+            eu_comb = eu_comb.drop_duplicates(["unit_id", "date", "lead_days"], keep="last").sort_values(["unit_id", "date", "lead_days"]).reset_index(drop=True)
+            tmp_e = eu_p.with_suffix(".tmp.parquet")
+            eu_comb.to_parquet(tmp_e, index=False)
+            tmp_e.replace(eu_p)
+            eu_ex = eu_comb
+
+    # 2. North America Weekly 63 (NOAA NCEP GFS 0.25 deg)
+    na_p = GLOBAL_CACHE_DIR / "noaa_gfs025_na63_hindcasts.parquet"
+    na_ex = pd.read_parquet(na_p) if na_p.exists() else pd.DataFrame()
+    na_have = {uid for uid, grp in na_ex.groupby("unit_id") if len(grp) >= 1500} if not na_ex.empty else set()
+    na_miss = [(uid, float(la), float(lo)) for uid, (la, lo) in sorted(na_centroids.items()) if uid not in na_have]
+    if na_miss:
+        logger.info("Fetching NOAA GFS 0.25 deg archived hindcasts for %d / %d North American jurisdictions...", len(na_miss), len(na_centroids))
+        df_na = _fetch_openmeteo_prev_runs_batch(na_miss, "gfs_seamless", windows, batch_size=8, sleep_s=2.8)
+        if not df_na.empty:
+            na_comb = pd.concat([na_ex, df_na], ignore_index=True) if not na_ex.empty else df_na
+            na_comb = na_comb.drop_duplicates(["unit_id", "date", "lead_days"], keep="last").sort_values(["unit_id", "date", "lead_days"]).reset_index(drop=True)
+            tmp_n = na_p.with_suffix(".tmp.parquet")
+            na_comb.to_parquet(tmp_n, index=False)
+            tmp_n.replace(na_p)
+            na_ex = na_comb
+
+    return eu_ex, na_ex
 
 
 def fetch_cams_pm25_international() -> pd.DataFrame:
