@@ -1,6 +1,5 @@
-"""National territorial configuration for THERMA: 41 Health Regions (39 Mainland ULS + Acores + Madeira),
-statutory 87 eVM/SICO ACeS -> 41 ULS mapping, 20 Districts/RA, 22 synoptic NWP anchors, 9 CAMS airshed anchors,
-THERMA (0 - 100) risk thresholds, heat phenomenon labels, and Portuguese accent-aware alphabetical sorting helper.
+"""Territorial and operational configuration for THERMA v1.0.0: international directory layout,
+risk level thresholds (0 - 100), accent-aware sorting, and optional regional crosswalk utilities.
 """
 
 import os

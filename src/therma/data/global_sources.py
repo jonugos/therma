@@ -418,11 +418,15 @@ def fetch_eurostat_nuts2(force: bool = False) -> pd.DataFrame:
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "eurostat_nuts2_weekly.parquet"
     if force or not path.exists():
-        url = f"{EUROSTAT_BASE}/demo_r_mwk2_ts?sex=T&sinceTimePeriod=2015-W01"
-        r = requests.get(url, timeout=45)
-        r.raise_for_status()
-        df = _decode_eurostat_jsonstat(r.json())
-        df = df[(df["geo"].str.len() == 4) & (~df["geo"].str.endswith("ZZ"))].copy()
+        parts = []
+        for s_wk, e_wk in [("2000-W01", "2008-W52"), ("2009-W01", "2016-W52"), ("2017-W01", None)]:
+            url = f"{EUROSTAT_BASE}/demo_r_mwk2_ts?sex=T&sinceTimePeriod={s_wk}" + (f"&untilTimePeriod={e_wk}" if e_wk else "")
+            r = requests.get(url, timeout=60)
+            r.raise_for_status()
+            df_c = _decode_eurostat_jsonstat(r.json())
+            df_c = df_c[(df_c["geo"].str.len() == 4) & (~df_c["geo"].str.endswith("ZZ"))].copy()
+            parts.append(df_c)
+        df = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["geo", "time_str"]).sort_values(["geo", "time_str"]).reset_index(drop=True)
         df.to_parquet(path, index=False)
     return pd.read_parquet(path)
 
@@ -432,14 +436,24 @@ def fetch_eurostat_nuts3(force: bool = False) -> pd.DataFrame:
     path = GLOBAL_CACHE_DIR / "eurostat_nuts3_weekly.parquet"
     if force or not path.exists():
         parts = []
-        for s_wk, e_wk in [("2015-W01", "2018-W52"), ("2019-W01", "2022-W52"), ("2023-W01", None)]:
+        for s_wk, e_wk in [
+            ("2000-W01", "2004-W53"), ("2005-W01", "2009-W53"),
+            ("2010-W01", "2014-W52"), ("2015-W01", "2018-W52"),
+            ("2019-W01", "2022-W52"), ("2023-W01", None),
+        ]:
             url = f"{EUROSTAT_BASE}/demo_r_mwk3_t?sinceTimePeriod={s_wk}" + (f"&untilTimePeriod={e_wk}" if e_wk else "")
-            r = requests.get(url, timeout=45)
-            r.raise_for_status()
-            df_c = _decode_eurostat_jsonstat(r.json())
-            df_c = df_c[(df_c["geo"].str.len() == 5) & (~df_c["geo"].str.endswith("ZZZ"))].copy()
-            parts.append(df_c)
-        df = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["geo", "time_str"])
+            try:
+                r = requests.get(url, timeout=60)
+                if r.status_code != 200:
+                    url = f"{EUROSTAT_BASE}/demo_r_mwk3_ts?sex=T&sinceTimePeriod={s_wk}" + (f"&untilTimePeriod={e_wk}" if e_wk else "")
+                    r = requests.get(url, timeout=60)
+                r.raise_for_status()
+                df_c = _decode_eurostat_jsonstat(r.json())
+                df_c = df_c[(df_c["geo"].str.len() == 5) & (~df_c["geo"].str.endswith("ZZZ"))].copy()
+                parts.append(df_c)
+            except Exception as exc:
+                logger.warning("Eurostat NUTS-3 chunk %s..%s skipped: %s", s_wk, e_wk, exc)
+        df = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["geo", "time_str"]).sort_values(["geo", "time_str"]).reset_index(drop=True)
         df.to_parquet(path, index=False)
     return pd.read_parquet(path)
 
@@ -451,9 +465,13 @@ def fetch_eurostat_age_weekly(force: bool = False) -> pd.DataFrame:
         age_bands = ["TOTAL", "Y65-69", "Y70-74", "Y75-79", "Y80-84", "Y85-89", "Y_GE90"]
         age_q = "&".join(f"age={a}" for a in age_bands)
         parts = []
-        for s_wk, e_wk in [("2015-W01", "2019-W52"), ("2020-W01", "2023-W52"), ("2024-W01", None)]:
+        for s_wk, e_wk in [
+            ("2000-W01", "2004-W53"), ("2005-W01", "2009-W53"),
+            ("2010-W01", "2014-W52"), ("2015-W01", "2019-W52"),
+            ("2020-W01", "2023-W52"), ("2024-W01", None),
+        ]:
             url = f"{EUROSTAT_BASE}/demo_r_mwk_05?sex=T&{age_q}&sinceTimePeriod={s_wk}" + (f"&untilTimePeriod={e_wk}" if e_wk else "")
-            r = requests.get(url, timeout=45)
+            r = requests.get(url, timeout=60)
             r.raise_for_status()
             df_c = _decode_eurostat_jsonstat(r.json(), extra_dim="age")
             df_c = df_c[df_c["geo"].str.len() == 2].copy()
@@ -465,8 +483,9 @@ def fetch_eurostat_age_weekly(force: bool = False) -> pd.DataFrame:
                 piv[col] = np.nan
         piv["deaths_total"] = piv["TOTAL"]
         piv["deaths_65p"] = piv[["Y65-69", "Y70-74", "Y75-79", "Y80-84", "Y85-89", "Y_GE90"]].sum(axis=1, min_count=4)
+        piv["deaths_75p"] = piv[["Y75-79", "Y80-84", "Y85-89", "Y_GE90"]].sum(axis=1, min_count=3)
         piv["deaths_85p"] = piv[["Y85-89", "Y_GE90"]].sum(axis=1, min_count=2)
-        out = piv[["geo", "time_str", "deaths_total", "deaths_65p", "deaths_85p"]].sort_values(["geo", "time_str"]).reset_index(drop=True)
+        out = piv[["geo", "time_str", "deaths_total", "deaths_65p", "deaths_75p", "deaths_85p"]].sort_values(["geo", "time_str"]).reset_index(drop=True)
         out.to_parquet(path, index=False)
     return pd.read_parquet(path)
 
@@ -857,11 +876,11 @@ def fetch_germany_destatis_daily(force: bool = False) -> pd.DataFrame:
         return out_rows
 
     all_rows: List[Tuple[str, str, float]] = []
-    r_hist = requests.get(DESTATIS_HIST_URL, timeout=45)
+    r_hist = requests.get(DESTATIS_HIST_URL, timeout=60)
     r_hist.raise_for_status()
     xl_h = pd.ExcelFile(io.BytesIO(r_hist.content))
-    all_rows.extend(_parse_sheet(xl_h, "csv-12613-08", min_yr=2014))
-    all_rows.extend(_parse_sheet(xl_h, "csv-12613-01", min_yr=2014))
+    all_rows.extend(_parse_sheet(xl_h, "csv-12613-08", min_yr=2000))
+    all_rows.extend(_parse_sheet(xl_h, "csv-12613-01", min_yr=2000))
 
     r_curr = requests.get(DESTATIS_CURR_URL, timeout=45)
     r_curr.raise_for_status()
@@ -1045,7 +1064,7 @@ def fetch_nasa_power_psychrometrics(force: bool = False) -> pd.DataFrame:
                     params={
                         "parameters": "T2M,T2M_MAX,T2M_MIN,RH2M,T2MDEW,WS10M,ALLSKY_SFC_SW_DWN",
                         "community": "SB", "longitude": round(lon, 3), "latitude": round(lat, 3),
-                        "start": "20150101", "end": "20261220", "format": "JSON",
+                        "start": "20000101", "end": "20261220", "format": "JSON",
                     },
                     timeout=35,
                 )
@@ -1160,7 +1179,7 @@ def sync_meteostat_daily_batch(station_ids: List[str], max_workers: int = 16) ->
 
 def load_station_daily_weather(
     sid: str,
-    start_date: str = "2014-01-01",
+    start_date: str = "2000-01-01",
     end_date: str = "2027-01-15",
     recent_stitch: Optional[Dict[str, Any]] = None,
 ) -> Optional[pd.DataFrame]:
@@ -1349,3 +1368,65 @@ def fetch_openmeteo_ecmwf_ensemble_batch(
     if cached:
         path.write_text(json.dumps(cached), encoding="utf-8")
     return cached
+
+
+CA_PROVINCE_META: Dict[str, Dict[str, Any]] = {
+    "CA-AB": {"geo_name": "Alberta", "name": "Alberta", "admin1": "01", "lat": 51.05, "lon": -114.07, "elderly_pct": 14.8},
+    "CA-BC": {"geo_name": "British Columbia", "name": "British Columbia", "admin1": "02", "lat": 49.28, "lon": -123.12, "elderly_pct": 20.3},
+    "CA-MB": {"geo_name": "Manitoba", "name": "Manitoba", "admin1": "03", "lat": 49.90, "lon": -97.14, "elderly_pct": 17.0},
+    "CA-NB": {"geo_name": "New Brunswick", "name": "New Brunswick", "admin1": "04", "lat": 45.96, "lon": -66.64, "elderly_pct": 22.8},
+    "CA-NL": {"geo_name": "Newfoundland and Labrador", "name": "Newfoundland and Labrador", "admin1": "05", "lat": 47.56, "lon": -52.71, "elderly_pct": 23.6},
+    "CA-NS": {"geo_name": "Nova Scotia", "name": "Nova Scotia", "admin1": "07", "lat": 44.65, "lon": -63.57, "elderly_pct": 22.2},
+    "CA-ON": {"geo_name": "Ontario", "name": "Ontario", "admin1": "08", "lat": 43.65, "lon": -79.38, "elderly_pct": 18.5},
+    "CA-PE": {"geo_name": "Prince Edward Island", "name": "Prince Edward Island", "admin1": "09", "lat": 46.24, "lon": -63.13, "elderly_pct": 21.2},
+    "CA-QC": {"geo_name": "Quebec", "name": "Quebec", "admin1": "10", "lat": 45.50, "lon": -73.57, "elderly_pct": 20.6},
+    "CA-SK": {"geo_name": "Saskatchewan", "name": "Saskatchewan", "admin1": "11", "lat": 50.45, "lon": -104.62, "elderly_pct": 17.5},
+}
+
+
+def build_canada_province_anchors(cities_df: pd.DataFrame, stations_df: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
+    """Build GeoNames population-weighted urban meteorological anchors for all 10 Canadian provinces."""
+    ca_cities = cities_df[cities_df["country_iso2"] == "CA"].copy()
+    out: Dict[str, Dict[str, Any]] = {}
+    for uid, meta in CA_PROVINCE_META.items():
+        sub = ca_cities[ca_cities["admin1_code"] == meta["admin1"]]
+        anchors, w_lat, w_lon = _pack_urban_anchors(sub, stations_df, "CA", max_cities=4, max_km=280.0) if not sub.empty else ([], meta["lat"], meta["lon"])
+        if not anchors:
+            m = match_urban_station(meta["lat"], meta["lon"], 150.0, stations_df, country_iso2="CA", max_km=280.0)
+            if m is None:
+                continue
+            sid, d_km, st_elev = m
+            anchors = [{"city": meta["name"], "lat": meta["lat"], "lon": meta["lon"], "elev_m": 150.0, "population": 250000.0, "station_id": sid, "station_dist_km": round(d_km, 1), "station_elev_m": round(st_elev, 1), "weight": 1.0}]
+        out[uid] = {
+            "id": uid, "name": meta["name"], "lat": w_lat, "lon": w_lon,
+            "elderly_pct": meta["elderly_pct"], "top_cities": [a["city"] for a in anchors[:3]], "anchors": anchors,
+        }
+    return out
+
+
+def fetch_canada_statcan_weekly() -> pd.DataFrame:
+    """Load cached Statistics Canada Table 13-10-0768-01 weekly provincial mortality (10 provinces, All-Age, >= 65y, >= 85y)."""
+    path = GLOBAL_CACHE_DIR / "statcan_weekly.parquet"
+    return pd.read_parquet(path) if path.exists() else pd.DataFrame()
+
+
+def load_subnational_elderly_demography() -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Load true sub-national population shares aged >= 65 years for European NUTS-2/3 (Eurostat demo_r_pjangrp3)
+    and US states/territories (CDC pre-holdout age shares)."""
+    eu_p = GLOBAL_CACHE_DIR / "eurostat_subnational_demography.json"
+    us_p = GLOBAL_CACHE_DIR / "us_state_elderly_index.json"
+    eu_map = json.loads(eu_p.read_text(encoding="utf-8")) if eu_p.exists() else {}
+    us_map = json.loads(us_p.read_text(encoding="utf-8")) if us_p.exists() else {}
+    return eu_map, us_map
+
+
+def fetch_noaa_gfsmex_hindcasts() -> pd.DataFrame:
+    """Load archived operational NOAA NCEP GFS-MEX 00 UTC hindcasts (15 US airport WMO hubs, D+1..D+7, 2023 - 2026)."""
+    path = GLOBAL_CACHE_DIR / "noaa_gfsmex_archived_nwp.parquet"
+    return pd.read_parquet(path) if path.exists() else pd.DataFrame()
+
+
+def fetch_cams_pm25_international() -> pd.DataFrame:
+    """Load archived Copernicus CAMS daily PM2.5 observations across 84 international urban hubs (2022 - 2026)."""
+    path = GLOBAL_CACHE_DIR / "openmeteo_cams_pm25.parquet"
+    return pd.read_parquet(path) if path.exists() else pd.DataFrame()
