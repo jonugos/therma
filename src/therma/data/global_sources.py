@@ -287,7 +287,9 @@ def build_population_weighted_urban_anchors(
             continue
         world_meta[iso3] = {
             "id": iso3, "iso2": iso2, "name": str(props.get("NAME_ENGL") or iso3),
-            "lat": w_lat, "lon": w_lon, "top_cities": [a["city"] for a in anchors[:4]], "anchors": anchors,
+            "lat": w_lat, "lon": w_lon,
+            "weighted_metro_pop": round(float(sum(a["weight"] * a["population"] for a in anchors)), 1),
+            "top_cities": [a["city"] for a in anchors[:4]], "anchors": anchors,
         }
 
     us_meta: Dict[str, Dict[str, Any]] = {}
@@ -314,7 +316,9 @@ def build_population_weighted_urban_anchors(
         uid = f"US-{st_code}"
         us_meta[uid] = {
             "id": uid, "state_code": st_code, "name": st_name,
-            "lat": w_lat, "lon": w_lon, "top_cities": [a["city"] for a in anchors[:3]], "anchors": anchors,
+            "lat": w_lat, "lon": w_lon,
+            "weighted_metro_pop": round(float(sum(a["weight"] * a["population"] for a in anchors)), 1),
+            "top_cities": [a["city"] for a in anchors[:3]], "anchors": anchors,
         }
 
     eu_iso2s = set(EUROSTAT_ISO2_TO_ISO3.keys()) | set(EUROSTAT_ISO2_TO_GEONAMES.values())
@@ -346,6 +350,7 @@ def build_population_weighted_urban_anchors(
                     "id": nid, "country_iso2": cntr_raw, "gn_iso2": gn_iso2,
                     "name": str(props.get("NAME_LATN") or props.get("NUTS_NAME") or nid),
                     "lat": round(float(rp.y), 3), "lon": round(float(rp.x), 3),
+                    "weighted_metro_pop": 50000.0,
                     "top_cities": [str(props.get("NAME_LATN") or nid)],
                     "anchors": [{"city": str(props.get("NAME_LATN") or nid), "lat": round(float(rp.y), 3), "lon": round(float(rp.x), 3), "elev_m": 150.0, "population": 50000.0, "station_id": sid, "station_dist_km": round(d_km, 1), "station_elev_m": round(st_elev, 1), "weight": 1.0}],
                 }
@@ -356,7 +361,9 @@ def build_population_weighted_urban_anchors(
             out_meta[nid] = {
                 "id": nid, "country_iso2": cntr_raw, "gn_iso2": gn_iso2,
                 "name": str(props.get("NAME_LATN") or props.get("NUTS_NAME") or nid),
-                "lat": w_lat, "lon": w_lon, "top_cities": [a["city"] for a in anchors[:3]], "anchors": anchors,
+                "lat": w_lat, "lon": w_lon,
+                "weighted_metro_pop": round(float(sum(a["weight"] * a["population"] for a in anchors)), 1),
+                "top_cities": [a["city"] for a in anchors[:3]], "anchors": anchors,
             }
         return out_meta
 
@@ -1106,6 +1113,121 @@ def fetch_nasa_power_psychrometrics(force: bool = False) -> pd.DataFrame:
     return out
 
 
+def expand_nasa_power_primary_hubs(
+    target_hubs: Dict[str, Tuple[float, float]],
+    max_workers: int = 12,
+    start_ymd: str = "20000101",
+    end_ymd: str = "20261220",
+) -> pd.DataFrame:
+    """Incrementally fetch 2000 - 2026 observed daily NASA POWER (MERRA-2/GEOS-IT) psychrometrics,
+    wind speed, and shortwave solar radiation ONLY for primary centroids not yet cached."""
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "nasa_power_daily_psychrometrics.parquet"
+    existing = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+    have_ids = set(existing["unit_id"].unique()) if not existing.empty else set()
+    missing = [(uid, float(lat), float(lon)) for uid, (lat, lon) in sorted(target_hubs.items()) if uid not in have_ids]
+    if not missing:
+        return existing
+    logger.info("Fetching %d new NASA POWER hubs (%s - %s) with %d workers...", len(missing), start_ymd, end_ymd, max_workers)
+
+    def _one_hub(item: Tuple[str, float, float]) -> Optional[pd.DataFrame]:
+        uid, lat, lon = item
+        for attempt in range(3):
+            try:
+                r = requests.get(
+                    NASA_POWER_URL,
+                    params={
+                        "parameters": "T2M,T2M_MAX,T2M_MIN,RH2M,T2MDEW,WS10M,ALLSKY_SFC_SW_DWN",
+                        "community": "SB", "longitude": round(lon, 3), "latitude": round(lat, 3),
+                        "start": start_ymd, "end": end_ymd, "format": "JSON",
+                    },
+                    timeout=30,
+                )
+                if r.status_code != 200:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                prm = (r.json().get("properties") or {}).get("parameter") or {}
+                t2m = prm.get("T2M") or {}
+                if not t2m:
+                    return None
+                dates_raw = sorted(t2m.keys())
+                df_u = pd.DataFrame({
+                    "unit_id": uid,
+                    "date": [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in dates_raw],
+                    "tavg": [float(t2m.get(d, -999.0)) for d in dates_raw],
+                    "tmax": [float((prm.get("T2M_MAX") or {}).get(d, -999.0)) for d in dates_raw],
+                    "tmin": [float((prm.get("T2M_MIN") or {}).get(d, -999.0)) for d in dates_raw],
+                    "rh2m": [float((prm.get("RH2M") or {}).get(d, -999.0)) for d in dates_raw],
+                    "t2mdew": [float((prm.get("T2MDEW") or {}).get(d, -999.0)) for d in dates_raw],
+                    "wspd": [float((prm.get("WS10M") or {}).get(d, -999.0)) * 3.6 for d in dates_raw],
+                    "solar_mj": [float((prm.get("ALLSKY_SFC_SW_DWN") or {}).get(d, -999.0)) for d in dates_raw],
+                })
+                for c in ("tavg", "tmax", "tmin", "rh2m", "t2mdew", "wspd", "solar_mj"):
+                    df_u.loc[df_u[c] < -900.0, c] = np.nan
+                return df_u.dropna(subset=["tavg", "tmax", "tmin"])
+            except Exception:
+                time.sleep(1.5 * (attempt + 1))
+        return None
+
+    new_frames: List[pd.DataFrame] = []
+    done = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for res in ex.map(_one_hub, missing):
+            done += 1
+            if res is not None and not res.empty:
+                new_frames.append(res)
+            if done % 50 == 0 or done == len(missing):
+                logger.info("NASA POWER expansion progress: %d / %d (%d succeeded)", done, len(missing), len(new_frames))
+    if not new_frames:
+        return existing
+    parts = [existing] if not existing.empty else []
+    parts.extend(new_frames)
+    out = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["unit_id", "date"], keep="last").sort_values(["unit_id", "date"]).reset_index(drop=True)
+    tmp_p = path.with_suffix(".tmp.parquet")
+    out.to_parquet(tmp_p, index=False)
+    tmp_p.replace(path)
+    logger.info("Expanded NASA POWER cache: %d hubs, %d station-days", out["unit_id"].nunique(), len(out))
+    return out
+
+
+def fetch_worldbank_socioeconomics(force: bool = False) -> Dict[str, Dict[str, float]]:
+    """Fetch open zero-key World Bank national structural vulnerability indicators:
+    elderly_pct (SP.POP.65UP.TO.ZS), population (SP.POP.TOTL),
+    gdp_ppp_pc (NY.GDP.PCAP.PP.KD: AC/cooling & healthcare proxy), urban_pct (SP.URB.TOTL.IN.ZS)."""
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "worldbank_socioeconomics.json"
+    if force or not path.exists():
+        soc: Dict[str, Dict[str, float]] = {}
+        base_demo = fetch_worldbank_demography(force=False)
+        for iso3, vals in base_demo.items():
+            soc[iso3] = dict(vals)
+        for ind, key in [
+            ("NY.GDP.PCAP.PP.KD", "gdp_ppp_pc"),
+            ("SP.URB.TOTL.IN.ZS", "urban_pct"),
+            ("SP.POP.65UP.TO.ZS", "elderly_pct"),
+            ("SP.POP.TOTL", "population"),
+        ]:
+            for yr in ("2023", "2022", "2021"):
+                try:
+                    r = requests.get(f"{WORLDBANK_BASE}/{ind}?date={yr}&format=json&per_page=400", timeout=25)
+                    if r.status_code != 200:
+                        continue
+                    payload = r.json()
+                    if not isinstance(payload, list) or len(payload) < 2:
+                        continue
+                    for row in payload[1]:
+                        iso3 = str(row.get("countryiso3code") or "").strip().upper()
+                        val = row.get("value")
+                        if iso3 and val is not None:
+                            soc.setdefault(iso3, {})
+                            if key not in soc[iso3]:
+                                soc[iso3][key] = round(float(val), 2)
+                except Exception:
+                    continue
+        path.write_text(json.dumps(soc, indent=2), encoding="utf-8")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def fetch_worldbank_demography(force: bool = False) -> Dict[str, Dict[str, float]]:
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "worldbank_demography.json"
@@ -1399,6 +1521,7 @@ def build_canada_province_anchors(cities_df: pd.DataFrame, stations_df: pd.DataF
             anchors = [{"city": meta["name"], "lat": meta["lat"], "lon": meta["lon"], "elev_m": 150.0, "population": 250000.0, "station_id": sid, "station_dist_km": round(d_km, 1), "station_elev_m": round(st_elev, 1), "weight": 1.0}]
         out[uid] = {
             "id": uid, "name": meta["name"], "lat": w_lat, "lon": w_lon,
+            "weighted_metro_pop": round(float(sum(a["weight"] * a["population"] for a in anchors)), 1),
             "elderly_pct": meta["elderly_pct"], "top_cities": [a["city"] for a in anchors[:3]], "anchors": anchors,
         }
     return out
@@ -1410,13 +1533,34 @@ def fetch_canada_statcan_weekly() -> pd.DataFrame:
     return pd.read_parquet(path) if path.exists() else pd.DataFrame()
 
 
+US_STATE_ELDERLY_PCT_2020: Dict[str, float] = {
+    "US-AL": 17.6, "US-AK": 13.0, "US-AZ": 18.5, "US-AR": 17.6, "US-CA": 15.2,
+    "US-CO": 15.1, "US-CT": 18.0, "US-DE": 20.0, "US-DC": 12.6, "US-FL": 21.3,
+    "US-GA": 14.7, "US-HI": 19.6, "US-ID": 16.6, "US-IL": 16.6, "US-IN": 16.4,
+    "US-IA": 17.9, "US-KS": 16.6, "US-KY": 17.2, "US-LA": 16.3, "US-ME": 21.8,
+    "US-MD": 16.3, "US-MA": 17.4, "US-MI": 18.1, "US-MN": 16.8, "US-MS": 16.8,
+    "US-MO": 17.6, "US-MT": 19.7, "US-NE": 16.5, "US-NV": 16.5, "US-NH": 19.3,
+    "US-NJ": 16.9, "US-NM": 18.5, "US-NY": 17.5, "US-NYC": 15.5, "US-NC": 17.0,
+    "US-ND": 16.1, "US-OH": 17.8, "US-OK": 16.4, "US-OR": 18.6, "US-PA": 19.1,
+    "US-PR": 22.7, "US-RI": 18.1, "US-SC": 18.7, "US-SD": 17.6, "US-TN": 17.0,
+    "US-TX": 13.1, "US-UT": 11.7, "US-VT": 20.6, "US-VA": 16.3, "US-WA": 16.2,
+    "US-WV": 20.9, "US-WI": 17.9, "US-WY": 17.6,
+}
+
+
 def load_subnational_elderly_demography() -> Tuple[Dict[str, float], Dict[str, float]]:
     """Load true sub-national population shares aged >= 65 years for European NUTS-2/3 (Eurostat demo_r_pjangrp3)
-    and US states/territories (CDC pre-holdout age shares)."""
+    and US states/territories (pre-2022 US Census / ACS 2020 state shares)."""
     eu_p = GLOBAL_CACHE_DIR / "eurostat_subnational_demography.json"
     us_p = GLOBAL_CACHE_DIR / "us_state_elderly_index.json"
     eu_map = json.loads(eu_p.read_text(encoding="utf-8")) if eu_p.exists() else {}
     us_map = json.loads(us_p.read_text(encoding="utf-8")) if us_p.exists() else {}
+    if not us_map:
+        us_map = dict(US_STATE_ELDERLY_PCT_2020)
+        for k, v in list(US_STATE_ELDERLY_PCT_2020.items()):
+            us_map[k.replace("US-", "")] = v
+        _ensure_dirs()
+        us_p.write_text(json.dumps(us_map, indent=2), encoding="utf-8")
     return eu_map, us_map
 
 

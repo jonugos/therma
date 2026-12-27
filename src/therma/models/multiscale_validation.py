@@ -52,6 +52,7 @@ from therma.data.global_sources import (
     fetch_us_cdc_state_weekly,
     fetch_world_mortality,
     fetch_worldbank_demography,
+    fetch_worldbank_socioeconomics,
     load_station_daily_weather,
     load_subnational_elderly_demography,
     match_urban_station,
@@ -116,7 +117,13 @@ def _attach_nasa_daily(wx: pd.DataFrame, uid: str, nasa_df: Optional[pd.DataFram
     sub_n = nasa_df[nasa_df["unit_id"] == uid].drop_duplicates("date").copy()
     if sub_n.empty:
         return wx
-    out = wx.merge(sub_n[["date", "t2mdew", "rh2m", "solar_mj"]], on="date", how="left")
+    out = wx.merge(sub_n[["date", "t2mdew", "rh2m", "solar_mj", "wspd"]].rename(columns={"wspd": "wspd_nasa"}), on="date", how="left")
+    if "wspd" in out.columns and "wspd_nasa" in out.columns:
+        out["wspd"] = out["wspd"].fillna(out["wspd_nasa"])
+    elif "wspd_nasa" in out.columns:
+        out["wspd"] = out["wspd_nasa"]
+    if "wspd_nasa" in out.columns:
+        out = out.drop(columns=["wspd_nasa"])
     if len(out) > 0:
         max_dt = pd.to_datetime(out["date"]).max()
         tail = sub_n[pd.to_datetime(sub_n["date"]) > max_dt].copy()
@@ -433,6 +440,9 @@ def evaluate_weekly_cohort_dlnm_blup(
             mmt_info["mmt_c"],
             tr_d_warm,
             early_d,
+            t2mdew=ddf["t2mdew"].to_numpy(dtype=float) if "t2mdew" in ddf.columns else None,
+            solar_mj=ddf["solar_mj"].to_numpy(dtype=float) if "solar_mj" in ddf.columns else None,
+            wspd_kmh=ddf["wspd"].to_numpy(dtype=float) if "wspd" in ddf.columns else None,
         )
         wk_idx = pu["week_day_indices"]
         wk_val = pu["week_day_valid"]
@@ -450,15 +460,23 @@ def evaluate_weekly_cohort_dlnm_blup(
         wt_time = np.power(0.5, np.maximum(0.0, float(np.max(t_yr[fit_m])) - t_yr) / 10.0)
 
         w_scale = max(float(np.mean(b_tr[fit_m] / (1.0 + b_tr[fit_m] / 80.0))), 1.0)
-        ridge_6 = w_scale * np.array([1.5, 2.5, 8.0, 8.0, 8.0, 5.0], dtype=float)
-        ridge_2 = w_scale * np.array([1.5, 2.5], dtype=float)
+        ridge_6 = w_scale * np.array([1.0, 2.0, 4.5, 4.5, 5.0, 4.5], dtype=float)
+        ridge_2 = w_scale * np.array([1.2, 2.0], dtype=float)
         th_f, V_f, phi_f = fit_weekly_basagana_ballester_irls(
             X_3d[fit_m], b_2d_tr[fit_m], wk_val[fit_m], y_w[fit_m],
             weights_time=wt_time[fit_m], ridge_lambda=ridge_6, nonneg_mask=nonneg_6, n_iter=7,
         )
-        # Pure-temperature 2-col model (acute_heat + extreme_curvature) for Forecaster.health benchmark
+        # Nested Multi-Day Tmax-Only DLNM (pure 0-2d Tmax hinge + curvature; NO Stage-0 MMT / NO psychrometrics)
+        tx_d_arr = ddf["tmax"].to_numpy(dtype=float)
+        p75_tx_u = float(cb_meta["p75_tmax_c"])
+        p90_tx_u = float(cb_meta["p90_tmax_c"])
+        X_tmax2_d = np.column_stack([
+            _lag_mean(np.maximum(0.0, tx_d_arr - p75_tx_u) / 5.0, 0, 2),
+            _lag_mean(np.power(np.maximum(0.0, tx_d_arr - p90_tx_u), 1.25) / 5.0, 0, 2),
+        ])
+        X_tmax2_3d = X_tmax2_d[wk_idx]
         th_p, V_p, phi_p = fit_weekly_basagana_ballester_irls(
-            X_3d[fit_m][:, :, :2], b_2d_tr[fit_m], wk_val[fit_m], y_w[fit_m],
+            X_tmax2_3d[fit_m], b_2d_tr[fit_m], wk_val[fit_m], y_w[fit_m],
             weights_time=wt_time[fit_m], ridge_lambda=ridge_2, nonneg_mask=np.array([True, True]), n_iter=7,
         )
 
@@ -473,19 +491,22 @@ def evaluate_weekly_cohort_dlnm_blup(
             float(pu["clim"]["warm_dtr_c"]),
             float(pu["clim"]["warm_rh_pct"]),
             float(pu.get("elderly_pct", 18.0)),
+            math.log10(max(float(pu.get("gdp_ppp_pc", 35000.0)), 500.0)),
+            math.log10(max(float(pu.get("weighted_metro_pop", 500000.0)), 1000.0)),
         ])
         unit_cache[uid] = {
-            "pu": pu, "X_d": X_d, "X_3d": X_3d, "mmt_c": mmt_info["mmt_c"], "mmp_pct": mmt_info["mmp_pct"],
+            "pu": pu, "X_d": X_d, "X_3d": X_3d, "X_tmax2_3d": X_tmax2_3d,
+            "mmt_c": mmt_info["mmt_c"], "mmp_pct": mmt_info["mmp_pct"],
             "cb_meta": cb_meta, "fit_m": fit_m, "wt_time": wt_time, "th_s1": th_f, "V_s1": V_f, "phi_s1": phi_f,
             "th_pure_s1": th_p, "phi_pure_s1": phi_p,
         }
 
-    # Stage 2: Full-covariance multivariate random-effects meta-regression (mvmeta BLUP)
+    # Stage 2: Full-covariance multivariate random-effects meta-regression (mvmeta BLUP, 6D predictors)
     M_raw = np.asarray(s1_meta_raw, dtype=float)
+    meta_mean = np.mean(M_raw[:, 1:], axis=0)
+    meta_sd = np.maximum(np.std(M_raw[:, 1:], axis=0), 1e-4)
     M_std = M_raw.copy()
-    for j in range(1, M_raw.shape[1]):
-        sd = float(np.std(M_raw[:, j]))
-        M_std[:, j] = (M_raw[:, j] - float(np.mean(M_raw[:, j]))) / max(sd, 1e-4)
+    M_std[:, 1:] = (M_raw[:, 1:] - meta_mean[None, :]) / meta_sd[None, :]
 
     mv_full = fit_mvmeta_blup(np.vstack(s1_thetas_full), s1_covs_full, M_std)
     mv_pure = fit_mvmeta_blup(np.vstack(s1_thetas_pure), s1_covs_pure, M_std)
@@ -498,8 +519,9 @@ def evaluate_weekly_cohort_dlnm_blup(
     all_crps_mod, all_crps_base = [], []
     cov_counts_nb2 = {lvl: [] for lvl in ("50", "80", "90", "95")}
     cov_counts_pois = {lvl: [] for lvl in ("50", "80", "90", "95")}
-    bench_acc: Dict[str, List[float]] = {k: [] for k in ("M1_threshold", "M2_unpooled_dry", "M3_pure_temp_blup", "M4_naive_weekly_mean", "M5_therma_blup")}
-    bench_bss_probs: Dict[str, List[np.ndarray]] = {k: [] for k in ("M1_threshold", "M2_unpooled_dry", "M3_pure_temp_blup", "M4_naive_weekly_mean", "M5_therma_blup")}
+    bench_keys = ("M1_static_p90", "M2_just_maxtemp_lag0", "M3_maxtemp_dlnm", "M4_plus_night_ehf", "M5_unpooled_biophysical", "M6_therma_reference_blup", "M4b_naive_weekly_mean")
+    bench_acc: Dict[str, List[float]] = {k: [] for k in bench_keys}
+    bench_bss_probs: Dict[str, List[np.ndarray]] = {k: [] for k in bench_keys}
 
     for i, uid in enumerate(s1_ids):
         uc = unit_cache[uid]
@@ -594,43 +616,88 @@ def evaluate_weekly_cohort_dlnm_blup(
         p_thr_u = np.clip(0.08 + 0.55 * (tx_wk[te_w] >= p90_tx_wk).astype(float), 0.0, 1.0)
         all_p_thr.append(p_thr_u)
 
-        # Pure-temp BLUP comparator
-        mu_pure, var_epi_p = predict_weekly_basagana_ballester(X_3d[:, :, :2], b_2d_te, wk_val, th_pure_blup, Sig_pure_blup)
+        # Pure Multi-Day Tmax-Only DLNM-BLUP comparator (M3)
+        mu_pure, var_epi_p = predict_weekly_basagana_ballester(uc["X_tmax2_3d"], b_2d_te, wk_val, th_pure_blup, Sig_pure_blup)
         ph_p = 1.0 / np.maximum(1.0 / max(uc["phi_pure_s1"] * kappa_phi, 0.4) + var_epi_p[te_w], 1e-4)
         eta_p = np.log(np.maximum(mu_pure[te_w], 0.5) / np.maximum(bt, 0.5))
         p_pure_u = nb2_surge_probability_eb(bt, eta_p, ph_p, rho_eb=rho_eb, thresh_rel=0.10)
         all_p_pure.append(p_pure_u)
 
         if run_competing_models:
+            w_sc_b = max(float(np.mean(b_tr_full[fit_m] / (1.0 + b_tr_full[fit_m] / 80.0))), 1.0)
+            ddf_u = pu["daily_df"]
+            tx_d_u = ddf_u["tmax"].to_numpy(dtype=float)
+            p75_d_u = float(uc["cb_meta"]["p75_tmax_c"])
+            p90_d_u = float(uc["cb_meta"]["p90_tmax_c"])
+
             # M1: Static Tmax >= P90 binary exceedance fitted on training
             x_thr = (tx_wk >= p90_tx_wk).astype(float)[:, None]
-            th_m1, _, phi_m1 = fit_daily_irls_nb2(x_thr[fit_m], y_w[fit_m], b_tr_full[fit_m], ridge_lambda=5.0, nonneg_mask=np.array([True]), n_iter=6)
+            th_m1, _, phi_m1 = fit_daily_irls_nb2(x_thr[fit_m], y_w[fit_m], b_tr_full[fit_m], ridge_lambda=w_sc_b, nonneg_mask=np.array([True]), n_iter=6)
             mu_m1 = base_out[te_w] * np.exp(np.clip(x_thr[te_w] @ th_m1, 0.0, 0.8))
             c_m1 = nb2_crpss_pct(yt, mu_m1, np.full(len(yt), max(phi_m1 * kappa_phi, 0.4)), bt, ph_b)
 
-            # M2: Unpooled Pure-Temp DLNM
-            mu_m2, _ = predict_weekly_basagana_ballester(X_3d[:, :, :2], b_2d_te, wk_val, uc["th_pure_s1"], None)
-            c_m2 = nb2_crpss_pct(yt, mu_m2[te_w], np.full(len(yt), max(uc["phi_pure_s1"] * kappa_phi, 0.4)), bt, ph_b)
+            # M2: Same-day continuous Tmax-Only ("Just Max Temp", lag 0 hinge + curvature)
+            X_lag0 = np.column_stack([
+                np.maximum(0.0, tx_d_u - p75_d_u) / 5.0,
+                np.power(np.maximum(0.0, tx_d_u - p90_d_u), 1.25) / 5.0,
+            ])
+            X_l0_3d = X_lag0[pu["week_day_indices"]]
+            th_m2, _, phi_m2 = fit_weekly_basagana_ballester_irls(
+                X_l0_3d[fit_m], b_2d_tr[fit_m], wk_val[fit_m], y_w[fit_m],
+                weights_time=uc["wt_time"][fit_m], ridge_lambda=w_sc_b * np.array([1.2, 2.0]), nonneg_mask=np.array([True, True]), n_iter=7,
+            )
+            mu_m2, _ = predict_weekly_basagana_ballester(X_l0_3d, b_2d_te, wk_val, th_m2, None)
+            c_m2 = nb2_crpss_pct(yt, mu_m2[te_w], np.full(len(yt), max(phi_m2 * kappa_phi, 0.4)), bt, ph_b)
 
-            # M3: Forecaster.health-style Pure-Temp DLNM-BLUP
+            # M3: Multi-day Tmax-Only DLNM-BLUP (0-2d Tmax hinge + curvature)
             c_m3 = nb2_crpss_pct(yt, mu_pure[te_w], ph_p, bt, ph_b)
 
-            # M4: Naive Weekly-Mean Biophysical Regression (averaging features instead of Basagana-Ballester)
-            X_wk_mean = np.sum(X_3d * wk_val[:, :, None], axis=1) / np.maximum(np.sum(wk_val, axis=1), 1.0)[:, None]
-            th_m4, _, phi_m4 = fit_daily_irls_nb2(X_wk_mean[fit_m], y_w[fit_m], b_tr_full[fit_m], weights_time=uc["wt_time"][fit_m], ridge_lambda=25.0, nonneg_mask=nonneg_6, n_iter=7)
-            mu_m4 = base_out[te_w] * np.exp(np.clip(X_wk_mean[te_w] @ th_m4, -0.45, 1.30))
-            c_m4 = nb2_crpss_pct(yt, mu_m4, np.full(len(yt), max(phi_m4 * kappa_phi, 0.4)), bt, ph_b)
+            # M4: + Stage-0 MMT + Nocturnal Tropical Nights & Multi-Day Cumulative Heat-Dome Storage (EHF)
+            th_m4, _, phi_m4 = fit_weekly_basagana_ballester_irls(
+                X_3d[fit_m][:, :, :3], b_2d_tr[fit_m], wk_val[fit_m], y_w[fit_m],
+                weights_time=uc["wt_time"][fit_m], ridge_lambda=w_sc_b * np.array([1.0, 2.0, 4.5]), nonneg_mask=np.ones(3, dtype=bool), n_iter=7,
+            )
+            mu_m4, _ = predict_weekly_basagana_ballester(X_3d[:, :, :3], b_2d_te, wk_val, th_m4, None)
+            c_m4 = nb2_crpss_pct(yt, mu_m4[te_w], np.full(len(yt), max(phi_m4 * kappa_phi, 0.4)), bt, ph_b)
 
-            bench_acc["M1_threshold"].append(c_m1)
-            bench_acc["M2_unpooled_dry"].append(c_m2)
-            bench_acc["M3_pure_temp_blup"].append(c_m3)
-            bench_acc["M4_naive_weekly_mean"].append(c_m4)
-            bench_acc["M5_therma_blup"].append(crpss)
-            bench_bss_probs["M1_threshold"].append(p_thr_u)
-            bench_bss_probs["M2_unpooled_dry"].append(nb2_surge_probability_eb(bt, np.log(np.maximum(mu_m2[te_w], 0.5) / bt), np.full(len(yt), max(uc["phi_pure_s1"] * kappa_phi, 0.4)), rho_eb=rho_eb))
-            bench_bss_probs["M3_pure_temp_blup"].append(p_pure_u)
-            bench_bss_probs["M4_naive_weekly_mean"].append(nb2_surge_probability_eb(bt, np.log(np.maximum(mu_m4, 0.5) / bt), np.full(len(yt), max(phi_m4 * kappa_phi, 0.4)), rho_eb=rho_eb))
-            bench_bss_probs["M5_therma_blup"].append(p_surge)
+            # M5: Unpooled Full 6-Feature Biophysical (no mvmeta BLUP shrinkage)
+            mu_m5, _ = predict_weekly_basagana_ballester(X_3d, b_2d_te, wk_val, uc["th_s1"], None)
+            c_m5 = nb2_crpss_pct(yt, mu_m5[te_w], np.full(len(yt), max(uc["phi_s1"] * kappa_phi, 0.4)), bt, ph_b)
+
+            # M4b: Genuine Naive Weekly-Mean Meteorological Regression (average raw daily Tavg/Tmax/Tmin/Twb
+            # inside each ISO week BEFORE applying non-linear MMT / P88 / Tmin / Twb thresholds!)
+            wk_den = np.maximum(np.sum(wk_val, axis=1), 1.0)
+            wk_idx_u = pu["week_day_indices"]
+            ta_wk_m = np.sum(ddf_u["tavg"].to_numpy(float)[wk_idx_u] * wk_val, axis=1) / wk_den
+            tx_wk_m = np.sum(tx_d_u[wk_idx_u] * wk_val, axis=1) / wk_den
+            tn_wk_m = np.sum(ddf_u["tmin"].to_numpy(float)[wk_idx_u] * wk_val, axis=1) / wk_den
+            twb_wk_m = np.sum(ddf_u["twb_max"].to_numpy(float)[wk_idx_u] * wk_val, axis=1) / wk_den
+            cbm_u = uc["cb_meta"]
+            X_wk_mean = np.column_stack([
+                np.maximum(0.0, ta_wk_m - float(uc["mmt_c"])) / 5.0,
+                np.power(np.maximum(0.0, tx_wk_m - float(cbm_u["p88_tmax_c"])), 1.2) / 5.0,
+                np.maximum(0.0, tn_wk_m - float(cbm_u["tn_thr_c"])) / 3.0,
+                np.maximum(0.0, twb_wk_m - float(cbm_u["p82_twb_c"])) / 3.0,
+            ])
+            th_m4b, _, phi_m4b = fit_daily_irls_nb2(X_wk_mean[fit_m], y_w[fit_m], b_tr_full[fit_m], weights_time=uc["wt_time"][fit_m], ridge_lambda=w_sc_b * 3.0, nonneg_mask=np.ones(4, dtype=bool), n_iter=7)
+            mu_m4b = base_out[te_w] * np.exp(np.clip(X_wk_mean[te_w] @ th_m4b, -0.45, 1.30))
+            c_m4b = nb2_crpss_pct(yt, mu_m4b, np.full(len(yt), max(phi_m4b * kappa_phi, 0.4)), bt, ph_b)
+
+            bench_acc["M1_static_p90"].append(c_m1)
+            bench_acc["M2_just_maxtemp_lag0"].append(c_m2)
+            bench_acc["M3_maxtemp_dlnm"].append(c_m3)
+            bench_acc["M4_plus_night_ehf"].append(c_m4)
+            bench_acc["M5_unpooled_biophysical"].append(c_m5)
+            bench_acc["M6_therma_reference_blup"].append(crpss)
+            bench_acc["M4b_naive_weekly_mean"].append(c_m4b)
+
+            bench_bss_probs["M1_static_p90"].append(p_thr_u)
+            bench_bss_probs["M2_just_maxtemp_lag0"].append(nb2_surge_probability_eb(bt, np.log(np.maximum(mu_m2[te_w], 0.5) / bt), np.full(len(yt), max(phi_m2 * kappa_phi, 0.4)), rho_eb=rho_eb))
+            bench_bss_probs["M3_maxtemp_dlnm"].append(p_pure_u)
+            bench_bss_probs["M4_plus_night_ehf"].append(nb2_surge_probability_eb(bt, np.log(np.maximum(mu_m4[te_w], 0.5) / bt), np.full(len(yt), max(phi_m4 * kappa_phi, 0.4)), rho_eb=rho_eb))
+            bench_bss_probs["M5_unpooled_biophysical"].append(nb2_surge_probability_eb(bt, np.log(np.maximum(mu_m5[te_w], 0.5) / bt), np.full(len(yt), max(uc["phi_s1"] * kappa_phi, 0.4)), rho_eb=rho_eb))
+            bench_bss_probs["M6_therma_reference_blup"].append(p_surge)
+            bench_bss_probs["M4b_naive_weekly_mean"].append(nb2_surge_probability_eb(bt, np.log(np.maximum(mu_m4b, 0.5) / bt), np.full(len(yt), max(phi_m4b * kappa_phi, 0.4)), rho_eb=rho_eb))
 
         per_unit[uid] = {
             "id": uid,
@@ -708,6 +775,7 @@ def evaluate_weekly_cohort_dlnm_blup(
         "mvmeta_cochran_Q": mv_full["cochran_Q"],
         "mvmeta_higgins_I2_pct": mv_full["higgins_I2_pct"],
         "reliability_10bin": murphy_reliability_curve(yb_all, pf_all, n_bins=10),
+        "static_reliability_10bin": murphy_reliability_curve(yb_all, pt_all, n_bins=10),
         "pit_hist_10bins": [int(x) for x in np.histogram(pit_all, bins=np.linspace(0.0, 1.0, 11))[0]],
         "dca": vickers_elkin_dca(yb_all, {"therma_blup": pf_all, "pure_temp_blup": pp_all, "static_tmax_p90": pt_all}),
     }
@@ -787,10 +855,19 @@ def evaluate_weekly_cohort_dlnm_blup(
         "loco_spatial_meta": loco_out,
         "per_unit": per_unit,
         "examples": examples_out,
-        "_mvmeta_fit": {"Gamma": mv_full["Gamma"].tolist(), "Psi": mv_full["Psi"].tolist(), "M_std": M_std.tolist()},
+        "_mvmeta_fit": {
+            "Gamma": mv_full["Gamma"].tolist(),
+            "Psi": mv_full["Psi"].tolist(),
+            "cov_gamma": mv_full["cov_gamma"].tolist(),
+            "meta_mean": meta_mean.tolist(),
+            "meta_sd": meta_sd.tolist(),
+            "M_std": M_std.tolist(),
+        },
         "_unit_thetas": {uid: mv_full["blups"][i].tolist() for i, uid in enumerate(s1_ids)},
+        "_unit_pure_thetas": {uid: mv_pure["blups"][i].tolist() for i, uid in enumerate(s1_ids)},
         "_unit_covs": {uid: mv_full["blup_covs"][i].tolist() for i, uid in enumerate(s1_ids)},
         "_unit_mmts": {uid: unit_cache[uid]["mmt_c"] for uid in s1_ids},
+        "_unit_cb_meta": {uid: unit_cache[uid]["cb_meta"] for uid in s1_ids},
     }
 
 
@@ -862,6 +939,7 @@ def evaluate_three_country_daily_and_aggregation(
     n2_df: pd.DataFrame,
     nasa_df: pd.DataFrame,
     eu_elderly_map: Dict[str, float],
+    soc_wb: Optional[Dict[str, Dict[str, float]]] = None,
     train_cutoff: str = "2022-01-01",
 ) -> Dict[str, Any]:
     """Unified 3-country open statutory daily benchmark (48 regions: Germany 16 [2000-2026], Spain 19 [2015-2026],
@@ -928,10 +1006,14 @@ def evaluate_three_country_daily_and_aggregation(
             w_dtr = float(np.nanmean(np.maximum(0.0, mrg.loc[tr_m & is_warm, "tmax"] - mrg.loc[tr_m & is_warm, "tmin"])))
             w_rh = float(np.nanmean(mrg.loc[tr_m & is_warm, "rh_peak"]))
             eld = float(eu_elderly_map.get(meta.get("nuts2", ""), 21.5 if country == "Germany" else 20.5))
+            iso3_c = "DEU" if country == "Germany" else "ESP"
+            gdp_c = float(((soc_wb or {}).get(iso3_c) or {}).get("gdp_ppp_pc", 54000.0 if country == "Germany" else 43000.0))
+            mpop_c = float((nuts2_anchors.get(meta.get("nuts2", "")) or {}).get("weighted_metro_pop", 600000.0))
             full_daily_units[uid] = {
                 "id": uid, "country": country, "name": meta["name"], "lat": meta["lat"], "lon": meta["lon"],
                 "nuts1": meta.get("nuts1"), "nuts2": meta.get("nuts2"), "mrg": mrg, "dt": dt, "y": y,
-                "b_tr": b_tr, "warm_tmean_c": w_tmean, "warm_dtr_c": w_dtr, "warm_rh_pct": w_rh, "elderly_pct": eld,
+                "b_tr": b_tr, "warm_tmean_c": w_tmean, "warm_dtr_c": w_dtr, "warm_rh_pct": w_rh,
+                "elderly_pct": eld, "gdp_ppp_pc": gdp_c, "weighted_metro_pop": mpop_c,
             }
             stage0_daily[uid] = {
                 "resolution": "daily", "lat": float(meta["lat"]), "tavg_daily": mrg["tavg"].to_numpy(float), "dates_daily": dt,
@@ -958,23 +1040,44 @@ def evaluate_three_country_daily_and_aggregation(
         X_d, cb_meta = build_daily_biophysical_cross_basis(
             mrg["tavg"].to_numpy(float), mrg["tmax"].to_numpy(float), mrg["tmin"].to_numpy(float),
             mrg["twb_max"].to_numpy(float), mmt_c, (dt < cut_ts) & is_warm, early_m,
+            t2mdew=mrg["t2mdew"].to_numpy(float) if "t2mdew" in mrg.columns else None,
+            solar_mj=mrg["solar_mj"].to_numpy(float) if "solar_mj" in mrg.columns else None,
+            wspd_kmh=mrg["wspd"].to_numpy(float) if "wspd" in mrg.columns else None,
         )
         not_cov = ~((dt >= COVID_START) & (dt <= COVID_END))
         fit_m = (dt < cut_ts) & not_cov & is_warm & np.isfinite(y)
-        t_yr = (dt.year.to_numpy(float) - 2020.0) + dt.dayofyear.to_numpy(float) / 365.25
+        t_yr = (dt.year.to_numpy(dtype=float) - 2020.0) + dt.dayofyear.to_numpy(dtype=float) / 365.25
         wt_d = np.power(0.5, np.maximum(0.0, float(np.max(t_yr[fit_m])) - t_yr) / 10.0)
 
         w_scale_d = max(float(np.mean(b_tr[fit_m] / (1.0 + b_tr[fit_m] / 60.0))), 1.0)
-        ridge_d6 = w_scale_d * np.array([1.5, 2.5, 6.0, 6.0, 6.0, 4.5], dtype=float)
-        ridge_d2 = w_scale_d * np.array([1.5, 2.5], dtype=float)
+        ridge_d6 = w_scale_d * np.array([1.0, 1.8, 2.4, 2.6, 2.8, 3.4], dtype=float)
+        ridge_d3 = w_scale_d * np.array([1.0, 1.8, 2.4], dtype=float)
+        ridge_d2 = w_scale_d * np.array([1.0, 1.8], dtype=float)
         th_d, V_d, phi_d = fit_daily_irls_nb2(X_d[fit_m], y[fit_m], b_tr[fit_m], weights_time=wt_d[fit_m], ridge_lambda=ridge_d6, nonneg_mask=nonneg_6, n_iter=7)
-        th_p, V_p, phi_p = fit_daily_irls_nb2(X_d[fit_m][:, :2], y[fit_m], b_tr[fit_m], weights_time=wt_d[fit_m], ridge_lambda=ridge_d2, nonneg_mask=np.array([True, True]), n_iter=7)
+        th_m4, _, phi_m4 = fit_daily_irls_nb2(X_d[fit_m][:, :3], y[fit_m], b_tr[fit_m], weights_time=wt_d[fit_m], ridge_lambda=ridge_d3, nonneg_mask=np.ones(3, dtype=bool), n_iter=7)
+
+        # Nested M1 Static P90, M2 Same-Day Just Max Temp (lag 0), & M3 Multi-Day Tmax-Only DLNM (0-2d)
+        tx_d_a = mrg["tmax"].to_numpy(float)
+        ta_d_a = mrg["tavg"].to_numpy(float)
+        tn_d_a = mrg["tmin"].to_numpy(float)
+        twb_d_a = mrg["twb_max"].to_numpy(float)
+        p75_tx_d, p88_tx_d, p90_tx_d = float(cb_meta["p75_tmax_c"]), float(cb_meta["p88_tmax_c"]), float(cb_meta["p90_tmax_c"])
+        X_m1 = (tx_d_a >= p90_tx_d).astype(float)[:, None]
+        th_m1, _, phi_m1 = fit_daily_irls_nb2(X_m1[fit_m], y[fit_m], b_tr[fit_m], weights_time=wt_d[fit_m], ridge_lambda=w_scale_d, nonneg_mask=np.array([True]), n_iter=6)
+        X_m2 = np.column_stack([np.maximum(0.0, tx_d_a - p75_tx_d) / 5.0, np.power(np.maximum(0.0, tx_d_a - p90_tx_d), 1.25) / 5.0])
+        th_m2, _, phi_m2 = fit_daily_irls_nb2(X_m2[fit_m], y[fit_m], b_tr[fit_m], weights_time=wt_d[fit_m], ridge_lambda=ridge_d2, nonneg_mask=np.array([True, True]), n_iter=7)
+        X_m3 = np.column_stack([
+            _lag_mean(np.maximum(0.0, tx_d_a - p75_tx_d) / 5.0, 0, 2),
+            _lag_mean(np.power(np.maximum(0.0, tx_d_a - p90_tx_d), 1.25) / 5.0, 0, 2),
+        ])
+        th_p, V_p, phi_p = fit_daily_irls_nb2(X_m3[fit_m], y[fit_m], b_tr[fit_m], weights_time=wt_d[fit_m], ridge_lambda=ridge_d2, nonneg_mask=np.array([True, True]), n_iter=7)
 
         # Temporal Aggregation Experiment: mask < 2022 daily deaths to ISO-week totals!
         iso_d = dt.isocalendar()
         tk_arr = np.array([f"{int(yr):04d}-W{int(wk):02d}" for yr, wk in zip(iso_d["year"], iso_d["week"])])
         tr_df_tmp = pd.DataFrame({"tk": tk_arr, "idx": np.arange(len(dt)), "y": y, "b": b_tr, "ok": fit_m})
         wk_idxs, wk_vals, wk_ys, wk_bs = [], [], [], []
+        wk_ta_m, wk_tx_m, wk_tn_m, wk_twb_m = [], [], [], []
         for _, grp in tr_df_tmp[tr_df_tmp["ok"]].groupby("tk", sort=True):
             if len(grp) < 5:
                 continue
@@ -984,20 +1087,41 @@ def evaluate_three_country_daily_and_aggregation(
             wk_idxs.append(ri); wk_vals.append(rv)
             wk_ys.append(float(np.sum(grp["y"].to_numpy(float)[: len(ii)])))
             wk_bs.append(float(np.sum(grp["b"].to_numpy(float)[: len(ii)])))
+            wk_ta_m.append(float(np.nanmean(ta_d_a[ii])))
+            wk_tx_m.append(float(np.nanmean(tx_d_a[ii])))
+            wk_tn_m.append(float(np.nanmean(tn_d_a[ii])))
+            wk_twb_m.append(float(np.nanmean(twb_d_a[ii])))
         wk_idx_m = np.vstack(wk_idxs); wk_val_m = np.vstack(wk_vals)
         wk_y_a = np.asarray(wk_ys, dtype=float); wk_b_a = np.asarray(wk_bs, dtype=float)
         X_3d_tr = X_d[wk_idx_m]
         b_2d_tr = (wk_b_a / np.maximum(np.sum(wk_val_m, axis=1), 1.0))[:, None] * wk_val_m
-        th_bb, V_bb, _ = fit_weekly_basagana_ballester_irls(X_3d_tr, b_2d_tr, wk_val_m, wk_y_a, ridge_lambda=30.0, nonneg_mask=nonneg_6, n_iter=7)
-        X_wk_m = np.sum(X_3d_tr * wk_val_m[:, :, None], axis=1) / np.maximum(np.sum(wk_val_m, axis=1), 1.0)[:, None]
-        th_nv, _, _ = fit_daily_irls_nb2(X_wk_m, wk_y_a, wk_b_a, ridge_lambda=30.0, nonneg_mask=nonneg_6, n_iter=7)
+        w_sc_w = max(float(np.mean(wk_b_a / (1.0 + wk_b_a / 80.0))), 1.0)
+        th_bb, V_bb, _ = fit_weekly_basagana_ballester_irls(X_3d_tr, b_2d_tr, wk_val_m, wk_y_a, ridge_lambda=w_sc_w * np.array([1.0, 2.0, 4.5, 4.5, 5.0, 4.5]), nonneg_mask=nonneg_6, n_iter=7)
+        # Genuine naive weekly-mean regression: average raw daily meteorology within each week BEFORE applying thresholds!
+        X_wk_m = np.column_stack([
+            np.maximum(0.0, np.asarray(wk_ta_m) - mmt_c) / 5.0,
+            np.power(np.maximum(0.0, np.asarray(wk_tx_m) - p88_tx_d), 1.2) / 5.0,
+            np.maximum(0.0, np.asarray(wk_tn_m) - float(cb_meta["tn_thr_c"])) / 3.0,
+            np.maximum(0.0, np.asarray(wk_twb_m) - float(cb_meta["p82_twb_c"])) / 3.0,
+        ])
+        th_nv_raw, _, _ = fit_daily_irls_nb2(X_wk_m, wk_y_a, wk_b_a, ridge_lambda=w_sc_w * 3.0, nonneg_mask=np.ones(4, dtype=bool), n_iter=7)
+        # Pad 4-feature naive weekly-mean estimate into 6-slot vector (0 for orthogonal acclim/harvesting unobservable in weekly averages)
+        th_nv = np.array([th_nv_raw[0], th_nv_raw[1], th_nv_raw[2], th_nv_raw[3], 0.0, 0.0], dtype=float)
 
         s1_th_daily.append(th_d); s1_V_daily.append(V_d)
         s1_th_pure.append(th_p); s1_V_pure.append(V_p)
         s1_th_bb_wk.append(th_bb); s1_V_bb_wk.append(V_bb)
         s1_th_naive_wk.append(th_nv)
-        s1_meta.append([1.0, u["warm_tmean_c"], u["warm_dtr_c"], u["warm_rh_pct"], u["elderly_pct"]])
-        daily_cache[uid] = {"X_d": X_d, "mmt_c": mmt_c, "mmp_pct": mmp_pct, "cb_meta": cb_meta, "fit_m": fit_m, "phi_d": phi_d, "phi_p": phi_p, "th_naive_wk": th_nv}
+        s1_meta.append([
+            1.0, u["warm_tmean_c"], u["warm_dtr_c"], u["warm_rh_pct"], u["elderly_pct"],
+            math.log10(max(u["gdp_ppp_pc"], 500.0)), math.log10(max(u["weighted_metro_pop"], 1000.0)),
+        ])
+        daily_cache[uid] = {
+            "X_d": X_d, "X_m1": X_m1, "X_m2": X_m2, "X_m3": X_m3, "wt_d": wt_d,
+            "mmt_c": mmt_c, "mmp_pct": mmp_pct, "cb_meta": cb_meta, "fit_m": fit_m,
+            "phi_d": phi_d, "phi_p": phi_p, "th_d": th_d, "th_m1": th_m1, "th_m2": th_m2, "th_m4": th_m4,
+            "th_naive_wk": th_nv,
+        }
 
     M_raw = np.asarray(s1_meta, dtype=float)
     M_std = M_raw.copy()
@@ -1012,9 +1136,19 @@ def evaluate_three_country_daily_and_aggregation(
     per_de, per_es, ex_de, ex_es = {}, {}, {}, {}
     agg_oracle_cr, agg_bb_cr, agg_naive_cr = [], [], []
     agg_oracle_3d, agg_bb_3d, agg_naive_3d = [], [], []
-    all_yb_d, all_pf_d, all_pp_d, all_pt_d = [], [], [], []
+    agg_parity_pts = []
+    all_yb_d, all_pf_d, all_pm3_d, all_pm2_d, all_pt_d = [], [], [], [], []
     phenom_acc = {"cool": [], "early_heat": [], "late_heat": [], "tropical_night": []}
+    daily_bench_acc = {k: [] for k in ("M1_static_p90", "M2_just_maxtemp_lag0", "M3_maxtemp_dlnm", "M4_plus_night_ehf", "M5_unpooled_biophysical", "M6_therma_reference_blup")}
+    daily_bench_3d = {k: [] for k in daily_bench_acc}
+    daily_bench_auc3 = {k: [] for k in daily_bench_acc}
     daily_blup_params: Dict[str, Dict[str, Any]] = {}
+    surf_tx_exc, surf_twb_exc, surf_rel_exc = [], [], []
+    streak_bins = {
+        "compound_tropical": {d: [] for d in (1, 2, 3, 4, 5)},
+        "early_season": {d: [] for d in (1, 2, 3, 4, 5)},
+        "late_dry": {d: [] for d in (1, 2, 3, 4, 5)},
+    }
 
     for i, uid in enumerate(uids_35):
         u = full_daily_units[uid]
@@ -1027,7 +1161,10 @@ def evaluate_three_country_daily_and_aggregation(
         th_p = np.maximum(0.0, mv_pure["blups"][i])
         th_bb_b = np.maximum(0.0, mv_bb_wk["blups"][i])
         th_nv = np.maximum(0.0, dc["th_naive_wk"])
-        daily_blup_params[uid] = {"theta": th_b, "Sigma": Sig_b, "theta_pure": th_p, "mmt_c": dc["mmt_c"], "cb_meta": dc["cb_meta"], "phi_d": dc["phi_d"]}
+        daily_blup_params[uid] = {
+            "theta": th_b, "Sigma": Sig_b, "theta_pure": th_p, "theta_m2": dc["th_m2"],
+            "mmt_c": dc["mmt_c"], "cb_meta": dc["cb_meta"], "phi_d": dc["phi_d"],
+        }
 
         # Causal walk-forward per-summer baseline
         base_out = np.copy(u["b_tr"])
@@ -1038,13 +1175,31 @@ def evaluate_three_country_daily_and_aggregation(
             s_m = (dt.year == yr) & is_warm
             base_out[s_m] = b_yr[s_m]
 
+        eta_m1 = np.clip(dc["X_m1"] @ dc["th_m1"], 0.0, 1.2)
+        eta_m2 = np.clip(dc["X_m2"] @ dc["th_m2"], 0.0, 1.25)
+        eta_p = np.clip(dc["X_m3"] @ th_p, -0.40, 1.30)
+        eta_m4 = np.clip(X_d[:, :3] @ dc["th_m4"], -0.40, 1.30)
+        eta_m5 = np.clip(X_d @ dc["th_d"], -0.40, 1.30)
         eta_b = np.clip(X_d @ th_b, -0.40, 1.30)
-        eta_p = np.clip(X_d[:, :2] @ th_p, -0.40, 1.30)
+        eta_b_ac = np.clip(X_d[:, :5] @ th_b[:5], 0.0, 1.30)
         eta_bb = np.clip(X_d @ th_bb_b, -0.40, 1.30)
-        eta_nv = np.clip(X_d @ th_nv, -0.40, 1.30)
+        # Genuine ecological weekly-mean baseline evaluated directly on daily weather using raw-averaged threshold params
+        X_nv_d = np.column_stack([
+            np.maximum(0.0, u["mrg"]["tavg"].to_numpy(float) - dc["mmt_c"]) / 5.0,
+            np.power(np.maximum(0.0, u["mrg"]["tmax"].to_numpy(float) - float(dc["cb_meta"]["p88_tmax_c"])), 1.2) / 5.0,
+            np.maximum(0.0, u["mrg"]["tmin"].to_numpy(float) - float(dc["cb_meta"]["tn_thr_c"])) / 3.0,
+            np.maximum(0.0, u["mrg"]["twb_max"].to_numpy(float) - float(dc["cb_meta"]["p82_twb_c"])) / 3.0,
+            np.zeros(len(dt), dtype=float),
+            np.zeros(len(dt), dtype=float),
+        ])
+        eta_nv = np.clip(X_nv_d @ th_nv, -0.40, 1.30)
 
-        mu_b = np.maximum(0.5, base_out * np.exp(eta_b))
+        mu_m1 = np.maximum(0.5, base_out * np.exp(eta_m1))
+        mu_m2 = np.maximum(0.5, base_out * np.exp(eta_m2))
         mu_p = np.maximum(0.5, base_out * np.exp(eta_p))
+        mu_m4 = np.maximum(0.5, base_out * np.exp(eta_m4))
+        mu_m5 = np.maximum(0.5, base_out * np.exp(eta_m5))
+        mu_b = np.maximum(0.5, base_out * np.exp(eta_b))
         mu_bb = np.maximum(0.5, base_out * np.exp(eta_bb))
         mu_nv = np.maximum(0.5, base_out * np.exp(eta_nv))
 
@@ -1074,25 +1229,64 @@ def evaluate_three_country_daily_and_aggregation(
         _, sk3_nv = _sk13(mu_nv[te_m])
         agg_oracle_cr.append(crpss_d); agg_bb_cr.append(crpss_bb); agg_naive_cr.append(crpss_nv)
         agg_oracle_3d.append(sk3_b); agg_bb_3d.append(sk3_bb); agg_naive_3d.append(sk3_nv)
+        agg_parity_pts.append({"id": uid, "country": u["country"], "oracle_crpss": round(crpss_d, 2), "bb_weekly_crpss": round(crpss_bb, 2), "naive_weekly_crpss": round(crpss_nv, 2)})
+
+        # Daily 6-step competing benchmark (M1..M6) & 3-day regional emergency ROC-AUC
+        y3_d = pd.Series(yt).rolling(3, min_periods=3).mean().dropna().to_numpy()
+        b3_d = pd.Series(bt).rolling(3, min_periods=3).mean().dropna().to_numpy()
+        exc3_d = (y3_d - b3_d) / np.maximum(b3_d, 1.0)
+        yb3_d = (exc3_d >= max(0.12, float(np.quantile(exc3_d, 0.93)))).astype(int)
+        tx_te = u["mrg"]["tmax"].to_numpy(float)[te_m]
+        tn_te = u["mrg"]["tmin"].to_numpy(float)[te_m]
+        twb_te = u["mrg"]["twb_max"].to_numpy(float)[te_m]
+        mo_te = dt[te_m].month.to_numpy()
+        p90_tx = float(dc["cb_meta"]["p90_tmax_c"])
+        p75_tx = float(dc["cb_meta"]["p75_tmax_c"])
+        p50_twb = float(np.nanpercentile(u["mrg"]["twb_max"].to_numpy(float)[fit_m], 50))
+        for mk, mv_arr, sc_arr in [
+            ("M1_static_p90", mu_m1[te_m], (tx_te >= p90_tx).astype(float)),
+            ("M2_just_maxtemp_lag0", mu_m2[te_m], eta_m2[te_m]),
+            ("M3_maxtemp_dlnm", mu_p[te_m], eta_p[te_m]),
+            ("M4_plus_night_ehf", mu_m4[te_m], eta_m4[te_m]),
+            ("M5_unpooled_biophysical", mu_m5[te_m], eta_m5[te_m]),
+            ("M6_therma_reference_blup", pt, eta_b_ac[te_m]),
+        ]:
+            daily_bench_acc[mk].append(nb2_crpss_pct(yt, mv_arr, ph_m, bt, ph_b))
+            daily_bench_3d[mk].append(_sk13(mv_arr)[1])
+            if len(np.unique(yb3_d)) == 2 and yb3_d.sum() >= 4:
+                s3_v = pd.Series(sc_arr).rolling(3, min_periods=3).mean().dropna().to_numpy()
+                daily_bench_auc3[mk].append(float(roc_auc_score(yb3_d, s3_v)))
 
         pis = nb2_prediction_intervals(pt, ph_m)
         cov95 = float(100.0 * np.mean((yt >= pis["95"][0]) & (yt <= pis["95"][1])))
         yb = (((yt - bt) / np.maximum(bt, 1.0)) >= 0.15).astype(int)
-        pf_u = nb2_surge_probability_eb(bt, eta_b[te_m], ph_m, rho_eb=rho_eb, thresh_rel=0.15)
-        pp_u = nb2_surge_probability_eb(bt, eta_p[te_m], ph_m, rho_eb=rho_eb, thresh_rel=0.15)
-        p90_tx = dc["cb_meta"]["p90_tmax_c"]
-        pt_u = np.clip(0.06 + 0.55 * (u["mrg"]["tmax"].to_numpy(float)[te_m] >= p90_tx).astype(float), 0.0, 1.0)
-        all_yb_d.append(yb); all_pf_d.append(pf_u); all_pp_d.append(pp_u); all_pt_d.append(pt_u)
+        pf_u = nb2_surge_probability_eb(bt, eta_b_ac[te_m], ph_m, rho_eb=rho_eb, thresh_rel=0.15)
+        pm3_u = nb2_surge_probability_eb(bt, eta_p[te_m], ph_m, rho_eb=rho_eb, thresh_rel=0.15)
+        pm2_u = nb2_surge_probability_eb(bt, eta_m2[te_m], ph_m, rho_eb=rho_eb, thresh_rel=0.15)
+        pt_u = np.clip(0.06 + 0.55 * (tx_te >= p90_tx).astype(float), 0.0, 1.0)
+        all_yb_d.append(yb); all_pf_d.append(pf_u); all_pm3_d.append(pm3_u); all_pm2_d.append(pm2_u); all_pt_d.append(pt_u)
 
-        # Early vs late season & tropical night excess attribution
+        # Early vs late season, tropical night excess, 2D Tmax x Twb surface, & heatwave streak escalation
         rel_exc = 100.0 * (yt - bt) / np.maximum(bt, 1.0)
-        tx_te = u["mrg"]["tmax"].to_numpy(float)[te_m]
-        tn_te = u["mrg"]["tmin"].to_numpy(float)[te_m]
-        mo_te = dt[te_m].month.to_numpy()
         phenom_acc["cool"].extend(rel_exc[tx_te < dc["mmt_c"] + 2.0].tolist())
         phenom_acc["early_heat"].extend(rel_exc[(tx_te >= p90_tx) & (mo_te <= 6)].tolist())
         phenom_acc["late_heat"].extend(rel_exc[(tx_te >= p90_tx) & (mo_te >= 7)].tolist())
         phenom_acc["tropical_night"].extend(rel_exc[tn_te >= 20.0].tolist())
+        surf_tx_exc.extend((tx_te - p75_tx).tolist())
+        surf_twb_exc.extend((twb_te - p50_twb).tolist())
+        surf_rel_exc.extend(rel_exc.tolist())
+        streak = 0
+        for jj in range(len(tx_te)):
+            if tx_te[jj] >= p75_tx:
+                streak = min(5, streak + 1)
+                if tn_te[jj] >= 20.0:
+                    streak_bins["compound_tropical"][streak].append(float(rel_exc[jj]))
+                elif mo_te[jj] <= 6:
+                    streak_bins["early_season"][streak].append(float(rel_exc[jj]))
+                else:
+                    streak_bins["late_dry"][streak].append(float(rel_exc[jj]))
+            else:
+                streak = 0
 
         rec = {
             "id": uid, "name": u["name"], "nuts1": u["nuts1"], "nuts2": u["nuts2"],
@@ -1140,7 +1334,13 @@ def evaluate_three_country_daily_and_aggregation(
             dt_d = pd.DatetimeIndex(wx["dt"])
             is_warm_d = (dt_d.month >= 5) & (dt_d.month <= 9)
             mmt_c = float(np.nanpercentile(wx.loc[dt_d < cut_ts, "tavg"], 66))
-            X_d, cb_m = build_daily_biophysical_cross_basis(wx["tavg"].to_numpy(float), wx["tmax"].to_numpy(float), wx["tmin"].to_numpy(float), wx["twb_max"].to_numpy(float), mmt_c, (dt_d < cut_ts) & is_warm_d, (dt_d.month >= 4) & (dt_d.month <= 6))
+            X_d, cb_m = build_daily_biophysical_cross_basis(
+                wx["tavg"].to_numpy(float), wx["tmax"].to_numpy(float), wx["tmin"].to_numpy(float), wx["twb_max"].to_numpy(float),
+                mmt_c, (dt_d < cut_ts) & is_warm_d, (dt_d.month >= 4) & (dt_d.month <= 6),
+                t2mdew=wx["t2mdew"].to_numpy(float) if "t2mdew" in wx.columns else None,
+                solar_mj=wx["solar_mj"].to_numpy(float) if "solar_mj" in wx.columns else None,
+                wspd_kmh=wx["wspd"].to_numpy(float) if "wspd" in wx.columns else None,
+            )
             wk_idx, wk_val = aligned["week_day_indices"], aligned["week_day_valid"]
             fit_w = tr_w & (~((dt_w >= COVID_START) & (dt_w <= COVID_END))) & _warm_season_mask(dt_w, meta["lat"], None) & np.isfinite(y_w)
             b_2d = (b_w / np.maximum(np.sum(wk_val, axis=1), 1.0))[:, None] * wk_val
@@ -1205,7 +1405,7 @@ def evaluate_three_country_daily_and_aggregation(
                     "skill_1d_pct": round(sk1_f, 2), "skill_3d_pct": round(sk3_f, 2),
                     "crpss_pct": round(crpss_f, 2), "cov95_pct": round(cov95_f, 1),
                 }
-                if uid in ("FR-75", "FR-84"):
+                if uid in ("FR-11", "FR-75", "FR-84"):
                     te_idx = np.where(te_f)[0]
                     ex_fr[uid] = {"name": fp["meta"]["name"], "dates": [str(dt_f[k].date()) for k in te_idx], "season_years": [int(dt_f[k].year) for k in te_idx], "observed": [round(float(y_f[k]), 1) for k in te_idx], "baseline": [round(float(base_f[k]), 1) for k in te_idx], "predicted": [round(float(mu_f[k]), 1) for k in te_idx], "lo95": [round(float(pis_f["95"][0][j]), 1) for j in range(len(te_idx))], "hi95": [round(float(pis_f["95"][1][j]), 1) for j in range(len(te_idx))], "skill_3d_pct": round(sk3_f, 2), "crpss_pct": round(crpss_f, 2)}
 
@@ -1235,10 +1435,109 @@ def evaluate_three_country_daily_and_aggregation(
         "Spain": [u["mrg"] for u in full_daily_units.values() if u["country"] == "Spain"],
     })
 
-    # Daily pooled DCA & Reliability across Germany + Spain
-    yb_d = np.concatenate(all_yb_d); pf_d = np.concatenate(all_pf_d); pp_d = np.concatenate(all_pp_d); pt_d = np.concatenate(all_pt_d)
-    dca_daily = vickers_elkin_dca(yb_d, {"therma_blup": pf_d, "pure_temp_blup": pp_d, "static_tmax_p90": pt_d})
+    # Daily pooled DCA (M6 vs M3 vs M2 vs M1) & Reliability across Germany + Spain
+    yb_d = np.concatenate(all_yb_d); pf_d = np.concatenate(all_pf_d)
+    pm3_d = np.concatenate(all_pm3_d); pm2_d = np.concatenate(all_pm2_d); pt_d = np.concatenate(all_pt_d)
+    dca_daily = vickers_elkin_dca(yb_d, {
+        "therma_reference_blup": pf_d,
+        "maxtemp_dlnm": pm3_d,
+        "just_maxtemp_lag0": pm2_d,
+        "static_tmax_p90": pt_d,
+    })
     rel_daily = murphy_reliability_curve(yb_d, pf_d, n_bins=10)
+    daily_comp_summary = {}
+    for mk in daily_bench_acc:
+        bcr = paired_bootstrap_and_wilcoxon(np.asarray(daily_bench_acc[mk], dtype=float))
+        bs3 = paired_bootstrap_and_wilcoxon(np.asarray(daily_bench_3d[mk], dtype=float))
+        daily_comp_summary[mk] = {
+            "mean_crpss_pct": bcr["mean"], "ci95": bcr["ci95"], "wilcoxon_p": bcr["wilcoxon_p"],
+            "mean_skill_3d_pct": bs3["mean"], "skill_3d_ci95": bs3["ci95"],
+            "mean_auc_3d_emergency": round(float(np.mean(daily_bench_auc3[mk])), 3) if daily_bench_auc3[mk] else None,
+        }
+
+    # Empirical 2D Compound Tmax x Observed Twb Excess-Mortality Surface (6 x 6 grid)
+    tx_e = np.asarray(surf_tx_exc, dtype=float); tw_e = np.asarray(surf_twb_exc, dtype=float); re_e = np.asarray(surf_rel_exc, dtype=float)
+    tx_edges = np.array([-6.0, -2.0, 0.0, 2.0, 4.0, 6.5, 13.0])
+    tw_edges = np.array([-6.0, -2.0, 0.0, 2.0, 4.0, 6.0, 11.0])
+    surf_grid = np.full((6, 6), np.nan); surf_cnt = np.zeros((6, 6), dtype=int)
+    for r_i in range(6):
+        for c_i in range(6):
+            mm = (tw_e >= tw_edges[r_i]) & (tw_e < tw_edges[r_i + 1]) & (tx_e >= tx_edges[c_i]) & (tx_e < tx_edges[c_i + 1])
+            surf_cnt[r_i, c_i] = int(np.sum(mm))
+            if surf_cnt[r_i, c_i] >= 25:
+                surf_grid[r_i, c_i] = round(float(np.mean(re_e[mm])), 2)
+    compound_surface = {
+        "tx_centers": [round(float(0.5 * (tx_edges[j] + tx_edges[j + 1])), 2) for j in range(6)],
+        "twb_centers": [round(float(0.5 * (tw_edges[j] + tw_edges[j + 1])), 2) for j in range(6)],
+        "excess_pct_grid": [[None if np.isnan(surf_grid[r, c]) else float(surf_grid[r, c]) for c in range(6)] for r in range(6)],
+        "counts_grid": surf_cnt.tolist(),
+    }
+
+    # Heatwave streak escalation curves (Day 1..5+)
+    streak_out: Dict[str, Any] = {}
+    for sk_k, dbins in streak_bins.items():
+        streak_out[sk_k] = {
+            str(d): {
+                "mean_pct": round(float(np.mean(vs)), 2) if len(vs) >= 20 else None,
+                "se_pct": round(float(np.std(vs) / math.sqrt(len(vs))), 2) if len(vs) >= 20 else None,
+                "n": len(vs),
+            }
+            for d, vs in dbins.items()
+        }
+
+    # Practitioner Sample-Size Learning Curve on Germany 16 (0, 1, 3, 5, 10, 20 pre-2022 training summers)
+    de_uids = [u_k for u_k in uids_35 if full_daily_units[u_k]["country"] == "Germany"]
+    lc_out = []
+    for n_sum in [0, 1, 3, 5, 10, 20]:
+        bl_cr, un_cr = [], []
+        for ii, uid in enumerate(de_uids):
+            idx_g = uids_35.index(uid)
+            u = full_daily_units[uid]; dc = daily_cache[uid]
+            dt, y, X_d = u["dt"], u["y"], dc["X_d"]
+            is_warm = (dt.month >= 5) & (dt.month <= 9)
+            te_m = (dt >= cut_ts) & is_warm & np.isfinite(y)
+            base_out = np.copy(u["b_tr"])
+            for yr in sorted(set(dt[te_m].year)):
+                s_start = pd.Timestamp(f"{yr}-05-01")
+                b_yr = _fit_causal_harmonic_baseline(dt, y, u["lat"], None, dt < (s_start - pd.Timedelta(days=14)), resolution="daily", season_start_ts=s_start, reporting_delay_days=14)
+                base_out[(dt.year == yr) & is_warm] = b_yr[(dt.year == yr) & is_warm]
+            yt, bt = y[te_m], base_out[te_m]
+            ph_lc = np.full(len(yt), max(dc["phi_d"], 1.0))
+
+            # Global/continental 6D mvmeta spatial prior excluding this German state (exact LOCO-style prior!)
+            others = [j for j in range(len(uids_35)) if uids_35[j] != uid]
+            mv_lo_d = fit_mvmeta_blup(
+                np.vstack([s1_th_daily[j] for j in others]),
+                [s1_V_daily[j] for j in others],
+                M_std[others],
+            )
+            th_pr, Psi_pr, _ = predict_out_of_sample_meta(mv_lo_d, M_std[idx_g], M_std[others])
+            th_pr = np.maximum(0.0, th_pr)
+            if n_sum == 0:
+                th_bl_k = th_pr
+                th_un_k = np.zeros(6, dtype=float)
+            else:
+                yr_lo = 2020 - n_sum
+                sub_tr = (dt.year >= yr_lo) & (dt.year <= 2019) & is_warm & np.isfinite(y)
+                w_sc = max(float(np.mean(u["b_tr"][sub_tr] / (1.0 + u["b_tr"][sub_tr] / 60.0))), 1.0)
+                th_l, V_l, _ = fit_daily_irls_nb2(
+                    X_d[sub_tr], y[sub_tr], u["b_tr"][sub_tr],
+                    weights_time=dc["wt_d"][sub_tr],
+                    ridge_lambda=w_sc * np.array([1.0, 1.8, 2.4, 2.6, 2.8, 3.4]),
+                    nonneg_mask=nonneg_6, n_iter=6,
+                )
+                W_s = Psi_pr @ np.linalg.pinv(V_l + Psi_pr + 1e-6 * np.eye(6))
+                th_bl_k = np.maximum(0.0, th_pr + W_s @ (th_l - th_pr))
+                th_un_k = np.maximum(0.0, th_l)
+            bl_cr.append(nb2_crpss_pct(yt, np.maximum(0.5, bt * np.exp(np.clip(X_d[te_m] @ th_bl_k, -0.35, 1.3))), ph_lc, bt, ph_lc))
+            un_cr.append(nb2_crpss_pct(yt, np.maximum(0.5, bt * np.exp(np.clip(X_d[te_m] @ th_un_k, -0.35, 1.3))), ph_lc, bt, ph_lc))
+        b_bl = paired_bootstrap_and_wilcoxon(np.asarray(bl_cr))
+        b_un = paired_bootstrap_and_wilcoxon(np.asarray(un_cr))
+        lc_out.append({
+            "n_summers": n_sum,
+            "blup_crpss_pct": b_bl["mean"], "blup_ci95": b_bl["ci95"],
+            "unpooled_crpss_pct": b_un["mean"], "unpooled_ci95": b_un["ci95"],
+        })
 
     # Temporal-Aggregation Recovery Benchmark summary
     b_or = paired_bootstrap_and_wilcoxon(np.asarray(agg_oracle_cr))
@@ -1254,6 +1553,7 @@ def evaluate_three_country_daily_and_aggregation(
         "naive_weekly_mean_3d_skill_pct": round(float(np.mean(agg_naive_3d)), 2),
         "recovery_ratio_pct": round(float(100.0 * b_bb["mean"] / max(b_or["mean"], 0.1)), 1),
         "p_bb_vs_naive": paired_bootstrap_and_wilcoxon(np.asarray(agg_bb_cr) - np.asarray(agg_naive_cr))["wilcoxon_p"],
+        "parity_points": agg_parity_pts,
     }
 
     phenomena_daily = {
@@ -1265,6 +1565,10 @@ def evaluate_three_country_daily_and_aggregation(
         "germany_daily_16": _pack_country_daily(per_de, "Germany Destatis Official Daily Mortality (2000 - 2026)", ex_de, "per_state_16"),
         "spain_daily_19": _pack_country_daily(per_es, "Spain ISCIII MoMo Official Daily Mortality (2015 - 2026)", ex_es, "per_ccaa_19"),
         "france_daily_13": _pack_country_daily(per_fr, "France INSEE Melodi Daily (2025 - 2026, Trained on 2000 - 2021 Weekly Eurostat)", ex_fr, "per_region_13"),
+        "daily_competing_models_35": daily_comp_summary,
+        "compound_tmax_twb_surface": compound_surface,
+        "heatwave_streak_curves": streak_out,
+        "sample_size_learning_curve": lc_out,
         "empirical_lag_profile_0_21d": lag_profile,
         "temporal_aggregation_recovery_benchmark": temporal_agg_benchmark,
         "daily_dca": dca_daily,
@@ -1291,7 +1595,10 @@ def evaluate_dual_continent_fixed_nwp_hindcasts(
     eu_hub_map = [("ESP", "ES-MD"), ("ES-CT", "ES-CT"), ("ES-AN", "ES-AN"), ("DEU", "DE-BE"), ("DE-BY", "DE-BY"), ("DE-NW", "DE-NW")]
     eu_by_lead: Dict[str, Any] = {}
     if not hc_eu.empty:
-        acc_eu: Dict[int, Dict[str, List[float]]] = {l: {"crpss": [], "sk3": [], "auc": [], "bss": [], "mae": [], "auc_thr": []} for l in leads}
+        acc_eu: Dict[int, Dict[str, List[float]]] = {
+            l: {"crpss": [], "crpss_m2": [], "sk3": [], "auc3_m6": [], "auc3_m3": [], "auc3_m2": [], "auc3_m1": [], "bss": [], "mae": []}
+            for l in leads
+        }
         for hc_id, uid in eu_hub_map:
             if uid not in daily_res["_full_daily_units"] or uid not in daily_res["_daily_blup_params"]:
                 continue
@@ -1301,14 +1608,12 @@ def evaluate_dual_continent_fixed_nwp_hindcasts(
             sub_hc = hc_eu[hc_eu["unit_id"] == hc_id]
             if len(sub_hc) < 200:
                 continue
-            # Restrict to exact intersection of 2024-05-01..2026-09-30 summer dates present across ALL leads (1,3,5,7)
             common_dates = set(mrg.loc[(dt >= "2024-05-01") & (dt.month >= 5) & (dt.month <= 9) & np.isfinite(y), "date"])
             for l_req in (1, 3, 5, 7):
                 common_dates &= set(sub_hc.loc[sub_hc["lead_days"] == l_req, "date"])
             if len(common_dates) < 80:
                 continue
             eval_mask = mrg["date"].isin(common_dates).to_numpy()
-            # Causal baseline strictly pre-May for 2024..2026
             base_out = np.copy(u["b_tr"])
             for yr in (2024, 2025, 2026):
                 s_start = pd.Timestamp(f"{yr}-05-01")
@@ -1316,7 +1621,15 @@ def evaluate_dual_continent_fixed_nwp_hindcasts(
                 base_out[(dt.year == yr) & (dt.month >= 5) & (dt.month <= 9)] = b_yr[(dt.year == yr) & (dt.month >= 5) & (dt.month <= 9)]
             yt, bt = y[eval_mask], base_out[eval_mask]
             ph_arr = np.full(len(yt), max(prm["phi_d"], 1.0))
-            yb = (((yt - bt) / np.maximum(bt, 1.0)) >= 0.15).astype(int)
+            y3 = pd.Series(yt).rolling(3, min_periods=3).mean().dropna().to_numpy()
+            b3 = pd.Series(bt).rolling(3, min_periods=3).mean().dropna().to_numpy()
+            exc3 = (y3 - b3) / np.maximum(b3, 1.0)
+            yb3 = (exc3 >= max(0.10, float(np.quantile(exc3, 0.90)))).astype(int)
+            p75_tx = float(prm["cb_meta"]["p75_tmax_c"])
+            p90_tx = float(prm["cb_meta"]["p90_tmax_c"])
+            td_col = mrg["t2mdew"].to_numpy(float) if "t2mdew" in mrg.columns else None
+            sol_col = mrg["solar_mj"].to_numpy(float) if "solar_mj" in mrg.columns else None
+            ws_col = mrg["wspd"].to_numpy(float) if "wspd" in mrg.columns else None
 
             for lead in leads:
                 wx_l = mrg[["date", "tavg", "tmax", "tmin", "twb_max"]].copy()
@@ -1332,34 +1645,55 @@ def evaluate_dual_continent_fixed_nwp_hindcasts(
                     wx_l = wm[["date", "tavg", "tmax", "tmin", "twb_max"]]
                 X_l, _ = build_daily_biophysical_cross_basis(
                     wx_l["tavg"].to_numpy(float), wx_l["tmax"].to_numpy(float), wx_l["tmin"].to_numpy(float),
-                    wx_l["twb_max"].to_numpy(float), prm["mmt_c"], (dt < "2022-01-01") & (dt.month >= 5) & (dt.month <= 9), (dt.month >= 4) & (dt.month <= 6),
+                    wx_l["twb_max"].to_numpy(float), prm["mmt_c"], (dt < "2022-01-01") & (dt.month >= 5) & (dt.month <= 9),
+                    (dt.month >= 4) & (dt.month <= 6), frozen_meta=prm["cb_meta"], t2mdew=td_col, solar_mj=sol_col, wspd_kmh=ws_col,
                 )
-                # FROZEN pre-2022 BLUP parameters applied directly to lead-L forecast weather!
                 eta_l = np.clip(X_l[eval_mask] @ prm["theta"], -0.40, 1.30)
+                eta_l_ac = np.clip(X_l[eval_mask, :5] @ prm["theta"][:5], 0.0, 1.30)
+                tx_l_all = wx_l["tmax"].to_numpy(float)
+                X_tmax2_l = np.column_stack([
+                    _lag_mean(np.maximum(0.0, tx_l_all - p75_tx) / 5.0, 0, 2),
+                    _lag_mean(np.power(np.maximum(0.0, tx_l_all - p90_tx), 1.25) / 5.0, 0, 2),
+                ])
+                eta_m3 = np.clip(X_tmax2_l[eval_mask] @ prm["theta_pure"], 0.0, 1.30)
+                tx_l_ev = tx_l_all[eval_mask]
+                X_m2_l = np.column_stack([np.maximum(0.0, tx_l_ev - p75_tx) / 5.0, np.power(np.maximum(0.0, tx_l_ev - p90_tx), 1.25) / 5.0])
+                eta_m2 = np.clip(X_m2_l @ np.asarray(prm["theta_m2"], dtype=float), 0.0, 1.25)
+
                 pt_l = np.maximum(0.5, bt * np.exp(eta_l))
+                pt_m2 = np.maximum(0.5, bt * np.exp(eta_m2))
                 acc_eu[lead]["crpss"].append(nb2_crpss_pct(yt, pt_l, ph_arr, bt, ph_arr))
-                y3 = pd.Series(yt).rolling(3, min_periods=3).mean().dropna().to_numpy()
-                b3 = pd.Series(bt).rolling(3, min_periods=3).mean().dropna().to_numpy()
+                acc_eu[lead]["crpss_m2"].append(nb2_crpss_pct(yt, pt_m2, ph_arr, bt, ph_arr))
                 p3 = pd.Series(pt_l).rolling(3, min_periods=3).mean().dropna().to_numpy()
                 acc_eu[lead]["sk3"].append(100.0 * (1.0 - float(np.sqrt(np.mean((y3 - p3) ** 2))) / max(float(np.sqrt(np.mean((y3 - b3) ** 2))), 1e-6)))
                 acc_eu[lead]["mae"].append(mae_tx)
-                if len(np.unique(yb)) == 2:
-                    prob_l = nb2_surge_probability_eb(bt, eta_l, ph_arr, rho_eb=0.75, thresh_rel=0.15)
-                    acc_eu[lead]["auc"].append(float(roc_auc_score(yb, prob_l)))
-                    acc_eu[lead]["bss"].append(brier_and_bss(yb, prob_l)[1])
-                    acc_eu[lead]["auc_thr"].append(float(roc_auc_score(yb, wx_l["tmax"].to_numpy(float)[eval_mask])))
+                if len(np.unique(yb3)) == 2 and yb3.sum() >= 3:
+                    acc_eu[lead]["auc3_m6"].append(float(roc_auc_score(yb3, pd.Series(eta_l_ac).rolling(3, min_periods=3).mean().dropna().to_numpy())))
+                    acc_eu[lead]["auc3_m3"].append(float(roc_auc_score(yb3, pd.Series(eta_m3).rolling(3, min_periods=3).mean().dropna().to_numpy())))
+                    acc_eu[lead]["auc3_m2"].append(float(roc_auc_score(yb3, pd.Series(eta_m2).rolling(3, min_periods=3).mean().dropna().to_numpy())))
+                    acc_eu[lead]["auc3_m1"].append(float(roc_auc_score(yb3, pd.Series((tx_l_ev >= p90_tx).astype(float)).rolling(3, min_periods=3).mean().dropna().to_numpy())))
+                    prob_l = nb2_surge_probability_eb(bt, eta_l_ac, ph_arr, rho_eb=0.75, thresh_rel=0.15)
+                    yb1 = (((yt - bt) / np.maximum(bt, 1.0)) >= 0.15).astype(int)
+                    if len(np.unique(yb1)) == 2:
+                        acc_eu[lead]["bss"].append(brier_and_bss(yb1, prob_l)[1])
 
         for lead in leads:
             a = acc_eu[lead]
             if a["crpss"]:
+                n_h = len(a["crpss"])
                 eu_by_lead[f"D+{lead}"] = {
-                    "lead_days": lead, "n_hubs": len(a["crpss"]),
+                    "lead_days": lead, "n_hubs": n_h,
                     "mean_tmax_mae_c": round(float(np.mean(a["mae"])), 2),
                     "mean_crpss_pct": round(float(np.mean(a["crpss"])), 2),
+                    "se_crpss_pct": round(float(np.std(a["crpss"]) / math.sqrt(max(n_h, 1))), 2),
+                    "m2_just_maxtemp_crpss_pct": round(float(np.mean(a["crpss_m2"])), 2),
                     "mean_skill_3d_pct": round(float(np.mean(a["sk3"])), 2),
-                    "mean_roc_auc": round(float(np.mean(a["auc"])), 3) if a["auc"] else None,
+                    "mean_roc_auc": round(float(np.mean(a["auc3_m6"])), 3) if a["auc3_m6"] else None,
+                    "se_roc_auc": round(float(np.std(a["auc3_m6"]) / math.sqrt(max(len(a["auc3_m6"]), 1))), 3) if a["auc3_m6"] else None,
+                    "m3_maxtemp_dlnm_roc_auc": round(float(np.mean(a["auc3_m3"])), 3) if a["auc3_m3"] else None,
+                    "m2_just_maxtemp_roc_auc": round(float(np.mean(a["auc3_m2"])), 3) if a["auc3_m2"] else None,
+                    "static_tmax_roc_auc": round(float(np.mean(a["auc3_m1"])), 3) if a["auc3_m1"] else None,
                     "mean_bss": round(float(np.mean(a["bss"])), 4) if a["bss"] else None,
-                    "static_tmax_roc_auc": round(float(np.mean(a["auc_thr"])), 3) if a["auc_thr"] else None,
                 }
 
     # 2. United States Weekly NOAA NCEP GFS-MEX 00 UTC Fixed-BLUP Hindcasts (15 US states, 2024 - 2026 summers)
@@ -1426,6 +1760,10 @@ def evaluate_dual_continent_fixed_nwp_hindcasts(
                 X_l, _ = build_daily_biophysical_cross_basis(
                     dl["tavg"].to_numpy(float), dl["tmax"].to_numpy(float), dl["tmin"].to_numpy(float),
                     dl["twb_max"].to_numpy(float), mmt_u, (dt_d < "2022-01-01") & (dt_d.month >= 5) & (dt_d.month <= 9), (dt_d.month >= 4) & (dt_d.month <= 6),
+                    frozen_meta=(us_eval.get("_unit_cb_meta") or {}).get(uid),
+                    t2mdew=ddf["t2mdew"].to_numpy(float) if "t2mdew" in ddf.columns else None,
+                    solar_mj=ddf["solar_mj"].to_numpy(float) if "solar_mj" in ddf.columns else None,
+                    wspd_kmh=ddf["wspd"].to_numpy(float) if "wspd" in ddf.columns else None,
                 )
                 mu_w, _ = predict_weekly_basagana_ballester(X_l[wk_idx], b_2d, wk_val, th_u, None)
                 pt = mu_w[eval_w]
@@ -1436,10 +1774,12 @@ def evaluate_dual_continent_fixed_nwp_hindcasts(
         for lead in leads:
             a = acc_us[lead]
             if a["crpss"]:
+                n_s = len(a["crpss"])
                 us_by_lead[f"D+{lead}"] = {
-                    "lead_days": lead, "n_states": len(a["crpss"]),
+                    "lead_days": lead, "n_states": n_s,
                     "mean_tavg_mae_c": round(float(np.mean(a["mae"])), 2),
                     "mean_crpss_pct": round(float(np.mean(a["crpss"])), 2),
+                    "se_crpss_pct": round(float(np.std(a["crpss"]) / math.sqrt(max(n_s, 1))), 2),
                     "mean_rmse_skill_pct": round(float(np.mean(a["rmse_sk"])), 2),
                 }
 
@@ -1474,7 +1814,14 @@ def evaluate_reporting_delay_and_cams_pm25(
             te_w = (dt_w >= "2022-01-01") & (dt_w > COVID_END) & (dt_w.month >= 5) & (dt_w.month <= 9) & np.isfinite(y_w)
             if int(te_w.sum()) < 15:
                 continue
-            X_d, _ = build_daily_biophysical_cross_basis(ddf["tavg"].to_numpy(float), ddf["tmax"].to_numpy(float), ddf["tmin"].to_numpy(float), ddf["twb_max"].to_numpy(float), mmt_u, (dt_d < "2022-01-01") & (dt_d.month >= 5) & (dt_d.month <= 9), (dt_d.month >= 4) & (dt_d.month <= 6))
+            X_d, _ = build_daily_biophysical_cross_basis(
+                ddf["tavg"].to_numpy(float), ddf["tmax"].to_numpy(float), ddf["tmin"].to_numpy(float), ddf["twb_max"].to_numpy(float),
+                mmt_u, (dt_d < "2022-01-01") & (dt_d.month >= 5) & (dt_d.month <= 9), (dt_d.month >= 4) & (dt_d.month <= 6),
+                frozen_meta=(us_eval.get("_unit_cb_meta") or {}).get(uid),
+                t2mdew=ddf["t2mdew"].to_numpy(float) if "t2mdew" in ddf.columns else None,
+                solar_mj=ddf["solar_mj"].to_numpy(float) if "solar_mj" in ddf.columns else None,
+                wspd_kmh=ddf["wspd"].to_numpy(float) if "wspd" in ddf.columns else None,
+            )
             wk_idx, wk_val = u["week_day_indices"], u["week_day_valid"]
             # Delay-truncated spring-shoulder baseline (respecting reporting delay dl weeks)
             b_trunc = _fit_causal_harmonic_baseline(dt_w, y_w, u["lat"], None, dt_w < "2022-01-01", resolution="weekly", season_start_ts=pd.Timestamp("2022-05-01"), reporting_delay_days=max(7 * dl, 7))
@@ -1507,6 +1854,8 @@ def evaluate_reporting_delay_and_cams_pm25(
         comb_th = {**us_eval.get("_unit_thetas", {}), **nuts2_eval.get("_unit_thetas", {})}
         comb_mmt = {**us_eval.get("_unit_mmts", {}), **nuts2_eval.get("_unit_mmts", {})}
         delta_crpss = []
+        per_hub_list = []
+        heat_alone_exc, compound_hp_exc = [], []
         for uid, grp in wk_pm.groupby("unit_id"):
             if uid not in comb_u or uid not in comb_th:
                 continue
@@ -1515,6 +1864,7 @@ def evaluate_reporting_delay_and_cams_pm25(
             dt_w = pd.DatetimeIndex(wdf["date"])
             y_w = wdf["deaths"].to_numpy(float)
             pm = wdf["pm25"].to_numpy(float)
+            tx_w = wdf["tmax_wk"].to_numpy(float)
             m_tr = (dt_w >= "2022-05-01") & (dt_w < "2024-01-01") & (dt_w.month >= 5) & (dt_w.month <= 9) & np.isfinite(y_w) & np.isfinite(pm)
             m_te = (dt_w >= "2024-05-01") & (dt_w.month >= 5) & (dt_w.month <= 9) & np.isfinite(y_w) & np.isfinite(pm)
             if int(m_tr.sum()) < 15 or int(m_te.sum()) < 15:
@@ -1522,20 +1872,35 @@ def evaluate_reporting_delay_and_cams_pm25(
             base_w = _fit_causal_harmonic_baseline(dt_w, y_w, u["lat"], None, dt_w < "2022-01-01", resolution="weekly")
             ddf = u["daily_df"]
             dt_d = pd.DatetimeIndex(ddf["dt"])
-            X_d, _ = build_daily_biophysical_cross_basis(ddf["tavg"].to_numpy(float), ddf["tmax"].to_numpy(float), ddf["tmin"].to_numpy(float), ddf["twb_max"].to_numpy(float), float(comb_mmt[uid]), (dt_d < "2022-01-01") & (dt_d.month >= 5) & (dt_d.month <= 9), (dt_d.month >= 4) & (dt_d.month <= 6))
+            X_d, _ = build_daily_biophysical_cross_basis(
+                ddf["tavg"].to_numpy(float), ddf["tmax"].to_numpy(float), ddf["tmin"].to_numpy(float), ddf["twb_max"].to_numpy(float),
+                float(comb_mmt[uid]), (dt_d < "2022-01-01") & (dt_d.month >= 5) & (dt_d.month <= 9), (dt_d.month >= 4) & (dt_d.month <= 6),
+                t2mdew=ddf["t2mdew"].to_numpy(float) if "t2mdew" in ddf.columns else None,
+                solar_mj=ddf["solar_mj"].to_numpy(float) if "solar_mj" in ddf.columns else None,
+                wspd_kmh=ddf["wspd"].to_numpy(float) if "wspd" in ddf.columns else None,
+            )
             wk_idx, wk_val = u["week_day_indices"], u["week_day_valid"]
             b_2d = (base_w / np.maximum(np.sum(wk_val, axis=1), 1.0))[:, None] * wk_val
             mu_base_th, _ = predict_weekly_basagana_ballester(X_d[wk_idx], b_2d, wk_val, np.asarray(comb_th[uid], dtype=float), None)
             p75_pm = float(np.nanpercentile(pm[m_tr], 75))
+            p75_tx_w = float(np.nanpercentile(tx_w[m_tr], 75))
             x_pm = (np.maximum(0.0, pm - p75_pm) / 10.0)[:, None]
             th_pm, _, _ = fit_daily_irls_nb2(x_pm[m_tr], y_w[m_tr], mu_base_th[m_tr], ridge_lambda=15.0, nonneg_mask=np.array([True]), n_iter=6)
             mu_pm = mu_base_th * np.exp(np.clip(x_pm @ th_pm, 0.0, 0.5))
             ph = np.full(int(m_te.sum()), 35.0)
             c0 = nb2_crpss_pct(y_w[m_te], mu_base_th[m_te], ph, base_w[m_te], ph)
             c1 = nb2_crpss_pct(y_w[m_te], mu_pm[m_te], ph, base_w[m_te], ph)
-            delta_crpss.append(c1 - c0)
+            d_val = float(c1 - c0)
+            delta_crpss.append(d_val)
+            per_hub_list.append({"unit_id": str(uid), "name": u["name"], "delta_pp": round(d_val, 3)})
+            rel_te = 100.0 * (y_w[m_te] - base_w[m_te]) / np.maximum(base_w[m_te], 1.0)
+            hot_te = tx_w[m_te] >= p75_tx_w
+            hi_pm = pm[m_te] >= p75_pm
+            heat_alone_exc.extend(rel_te[hot_te & (~hi_pm)].tolist())
+            compound_hp_exc.extend(rel_te[hot_te & hi_pm].tolist())
         if delta_crpss:
             bd = paired_bootstrap_and_wilcoxon(np.asarray(delta_crpss))
+            per_hub_list.sort(key=lambda r: r["delta_pp"])
             cams_out = {
                 "source": "Copernicus CAMS Daily PM2.5 (2022 - 2026, Open-Meteo)",
                 "n_daily_rows": int(len(cams_df)),
@@ -1544,6 +1909,9 @@ def evaluate_reporting_delay_and_cams_pm25(
                 "delta_crpss_ci95_pp": bd["ci95"],
                 "wilcoxon_p_value": bd["wilcoxon_p"],
                 "per_hub_deltas": [round(float(x), 3) for x in delta_crpss],
+                "per_hub_list": per_hub_list,
+                "heat_alone_excess_pct": round(float(np.mean(heat_alone_exc)), 2) if heat_alone_exc else None,
+                "compound_heat_pm25_excess_pct": round(float(np.mean(compound_hp_exc)), 2) if compound_hp_exc else None,
             }
     return delay_out, cams_out
 
@@ -1556,7 +1924,7 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
     stations_df = fetch_meteostat_station_catalog()
     anchors = build_population_weighted_urban_anchors(gisco, cities_df, stations_df)
     ca_anchors = build_canada_province_anchors(cities_df, stations_df)
-    demo_wb = fetch_worldbank_demography()
+    demo_wb = fetch_worldbank_socioeconomics()
     eu_eld_map, us_eld_map = load_subnational_elderly_demography()
 
     wm_df = fetch_world_mortality()
@@ -1610,6 +1978,8 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
             "id": iso3, "name": u_meta["name"], "continent": ISO3_TO_CONTINENT.get(iso3, "Other"),
             "lat": u_meta["lat"], "lon": u_meta["lon"],
             "elderly_pct": float((demo_wb.get(iso3) or {}).get("elderly_pct", 16.0)),
+            "gdp_ppp_pc": float((demo_wb.get(iso3) or {}).get("gdp_ppp_pc", 32000.0)),
+            "weighted_metro_pop": float(u_meta.get("weighted_metro_pop", 800000.0)),
             "clim": wx_res[1], **aligned,
         }
 
@@ -1628,11 +1998,13 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
         if aligned is None:
             continue
         eld_u = float(us_eld_map.get(uid, us_eld_map.get(u_meta["state_code"], 17.7)))
-        obj = {"id": uid, "name": u_meta["name"], "continent": "North America", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": eld_u, "clim": wx_res[1], **aligned}
+        us_gdp = float((demo_wb.get("USA") or {}).get("gdp_ppp_pc", 74000.0))
+        obj = {"id": uid, "name": u_meta["name"], "continent": "North America", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": eld_u, "gdp_ppp_pc": us_gdp, "weighted_metro_pop": float(u_meta.get("weighted_metro_pop", 600000.0)), "clim": wx_res[1], **aligned}
         us_units[uid] = obj
         na_units[uid] = obj
 
     ca_65p_units, ca_85p_units = {}, {}
+    ca_gdp = float((demo_wb.get("CAN") or {}).get("gdp_ppp_pc", 56000.0))
     if not ca_df.empty:
         geo_to_ca = {m["geo_name"]: uid for uid, m in CA_PROVINCE_META.items()}
         for gname, grp in ca_df.groupby("geo_name"):
@@ -1640,28 +2012,28 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
             if not uid or uid not in ca_anchors:
                 continue
             u_meta = ca_anchors[uid]
-            wx_res = _build_population_weighted_daily_weather(u_meta["anchors"], st_cache, u_meta["lat"])
+            wx_res = _build_population_weighted_daily_weather(u_meta["anchors"], st_cache, u_meta["lat"], uid_nasa=uid, nasa_df=nasa_df)
             if wx_res is None:
                 continue
             aligned = _align_weekly_daily_tensor(wx_res[0], grp[["time_key", "deaths"]])
             if aligned is None:
                 continue
-            obj = {"id": uid, "name": u_meta["name"], "continent": "North America", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": u_meta["elderly_pct"], "clim": wx_res[1], **aligned}
+            obj = {"id": uid, "name": u_meta["name"], "continent": "North America", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": u_meta["elderly_pct"], "gdp_ppp_pc": ca_gdp, "weighted_metro_pop": float(u_meta.get("weighted_metro_pop", 500000.0)), "clim": wx_res[1], **aligned}
             na_units[uid] = obj
             for col, td in [("deaths_65p", ca_65p_units), ("deaths_85p", ca_85p_units)]:
                 if col in grp.columns:
                     al_a = _align_weekly_daily_tensor(wx_res[0], grp[["time_key", col]].rename(columns={col: "deaths"}))
                     if al_a is not None:
-                        td[uid] = {"id": uid, "name": u_meta["name"], "continent": "North America", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": u_meta["elderly_pct"], "clim": wx_res[1], **al_a}
+                        td[uid] = {"id": uid, "name": u_meta["name"], "continent": "North America", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": u_meta["elderly_pct"], "gdp_ppp_pc": ca_gdp, "weighted_metro_pop": float(u_meta.get("weighted_metro_pop", 500000.0)), "clim": wx_res[1], **al_a}
 
-    # Build Tier 2B Pan-European NUTS-2 & Tier 2C NUTS-3 (2000 - 2026) with TRUE Eurostat sub-national % >= 65y!
+    # Build Tier 2B Pan-European NUTS-2 & Tier 2C NUTS-3 (2000 - 2026) with TRUE Eurostat % >= 65y + NASA POWER observed psychrometrics!
     nuts2_units: Dict[str, Dict[str, Any]] = {}
     for nid, grp in n2_df.groupby("geo"):
         nid = str(nid)
         if nid not in anchors["nuts2"]:
             continue
         u_meta = anchors["nuts2"][nid]
-        wx_res = _build_population_weighted_daily_weather(u_meta["anchors"], st_cache, u_meta["lat"])
+        wx_res = _build_population_weighted_daily_weather(u_meta["anchors"], st_cache, u_meta["lat"], uid_nasa=nid, nasa_df=nasa_df)
         if wx_res is None:
             continue
         aligned = _align_weekly_daily_tensor(wx_res[0], grp.rename(columns={"time_str": "time_key"})[["time_key", "deaths"]])
@@ -1669,7 +2041,8 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
             continue
         iso3 = EUROSTAT_ISO2_TO_ISO3.get(u_meta["country_iso2"], "")
         eld_n2 = float(eu_eld_map.get(nid, (demo_wb.get(iso3) or {}).get("elderly_pct", 21.0)))
-        nuts2_units[nid] = {"id": nid, "name": u_meta["name"], "continent": "Europe", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": eld_n2, "clim": wx_res[1], **aligned}
+        gdp_n2 = float((demo_wb.get(iso3) or {}).get("gdp_ppp_pc", 42000.0))
+        nuts2_units[nid] = {"id": nid, "name": u_meta["name"], "continent": "Europe", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": eld_n2, "gdp_ppp_pc": gdp_n2, "weighted_metro_pop": float(u_meta.get("weighted_metro_pop", 400000.0)), "clim": wx_res[1], **aligned}
 
     nuts3_units: Dict[str, Dict[str, Any]] = {}
     for nid, grp in n3_df.groupby("geo"):
@@ -1677,7 +2050,7 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
         if nid not in anchors["nuts3"]:
             continue
         u_meta = anchors["nuts3"][nid]
-        wx_res = _build_population_weighted_daily_weather(u_meta["anchors"], st_cache, u_meta["lat"])
+        wx_res = _build_population_weighted_daily_weather(u_meta["anchors"], st_cache, u_meta["lat"], uid_nasa=nid[:4], nasa_df=nasa_df)
         if wx_res is None:
             continue
         aligned = _align_weekly_daily_tensor(wx_res[0], grp.rename(columns={"time_str": "time_key"})[["time_key", "deaths"]])
@@ -1685,7 +2058,8 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
             continue
         iso3 = EUROSTAT_ISO2_TO_ISO3.get(u_meta["country_iso2"], "")
         eld_n3 = float(eu_eld_map.get(nid, eu_eld_map.get(nid[:4], (demo_wb.get(iso3) or {}).get("elderly_pct", 21.0))))
-        nuts3_units[nid] = {"id": nid, "name": u_meta["name"], "continent": "Europe", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": eld_n3, "clim": wx_res[1], **aligned}
+        gdp_n3 = float((demo_wb.get(iso3) or {}).get("gdp_ppp_pc", 42000.0))
+        nuts3_units[nid] = {"id": nid, "name": u_meta["name"], "continent": "Europe", "lat": u_meta["lat"], "lon": u_meta["lon"], "elderly_pct": eld_n3, "gdp_ppp_pc": gdp_n3, "weighted_metro_pop": float(u_meta.get("weighted_metro_pop", 150000.0)), "clim": wx_res[1], **aligned}
 
     # Older-adult strata: Europe (>= 65y, >= 75y, >= 85y, 2000-2026) & US (>= 65y, >= 75y, >= 85y)
     eu_65p, eu_75p, eu_85p = {}, {}, {}
@@ -1731,7 +2105,7 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
     t_ca85 = evaluate_weekly_cohort_dlnm_blup(ca_85p_units, "Canada 10 Provinces Age >= 85y")
 
     logger.info("Evaluating 3-Country Daily Benchmark (Germany 16, Spain 19, France 13) & Temporal Aggregation Recovery...")
-    daily_res = evaluate_three_country_daily_and_aggregation(stations_df, st_cache, anchors["nuts2"], n2_df, nasa_df, eu_eld_map)
+    daily_res = evaluate_three_country_daily_and_aggregation(stations_df, st_cache, anchors["nuts2"], n2_df, nasa_df, eu_eld_map, soc_wb=demo_wb)
 
     logger.info("Evaluating Dual-Continent Fixed-BLUP Real Archived NWP Hindcasts (ECMWF IFS Europe + NOAA GFS-MEX US)...")
     nwp_dual = evaluate_dual_continent_fixed_nwp_hindcasts(daily_res, us_units, t2a_na)
@@ -1826,6 +2200,10 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
             "germany_destatis_16": daily_res["germany_daily_16"],
             "spain_momo_19": daily_res["spain_daily_19"],
             "france_insee_13": daily_res["france_daily_13"],
+            "daily_competing_models_35": daily_res["daily_competing_models_35"],
+            "compound_tmax_twb_surface": daily_res["compound_tmax_twb_surface"],
+            "heatwave_streak_curves": daily_res["heatwave_streak_curves"],
+            "sample_size_learning_curve": daily_res["sample_size_learning_curve"],
             "empirical_lag_profile_0_21d": daily_res["empirical_lag_profile_0_21d"],
             "temporal_aggregation_recovery": daily_res["temporal_aggregation_recovery_benchmark"],
             "daily_dca": daily_res["daily_dca"],
@@ -1849,4 +2227,24 @@ def run_full_therma_v10_validation(save_json: bool = True) -> Dict[str, Any]:
     if save_json:
         GLOBAL_VAL_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         logger.info("Saved THERMA v1.0.0 validation to %s (total primary jurisdictions = %d)", GLOBAL_VAL_PATH, total_primary)
+        # Export lightweight tracked 6D reference prior for turnkey custom-geography CLI
+        mv_ref = t1_global["_mvmeta_fit"]
+        Z_ref = np.asarray(mv_ref["M_std"], dtype=float)[:, 1:]
+        cov_z_inv = np.linalg.pinv(np.cov(Z_ref.T) + 1e-3 * np.eye(Z_ref.shape[1]))
+        prior_obj = {
+            "version": "v1.0.0",
+            "meta_names": ["warm_tmean_c", "warm_dtr_c", "warm_rh_pct", "elderly_pct", "log10_gdp_ppp_pc", "log10_urban_pop"],
+            "meta_mean": mv_ref["meta_mean"],
+            "meta_sd": mv_ref["meta_sd"],
+            "Gamma": mv_ref["Gamma"],
+            "Psi": mv_ref["Psi"],
+            "cov_gamma": mv_ref["cov_gamma"],
+            "cov_z_inv": cov_z_inv.tolist(),
+            "mmt_ols_slope": round(float(sl_m), 4),
+            "mmt_ols_intercept": round(float(ic_m), 4),
+            "default_phi_nb2": 45.0,
+        }
+        prior_path = DATA_CACHE_DIR / "therma_v10_reference_prior.json"
+        prior_path.write_text(json.dumps(prior_obj, indent=2), encoding="utf-8")
+        logger.info("Exported lightweight 6D reference prior to %s", prior_path)
     return payload

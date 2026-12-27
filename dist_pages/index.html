@@ -3,10 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>THERMA: Thermal Hazard &amp; Excess-Risk Mortality Architecture</title>
+  <title>THERMA v1.0.0: Thermal Hazard and Excess-Risk Mortality Architecture</title>
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-  <script src="https://unpkg.com/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
   <style>
     :root {
       --bg-dark: #0f1117;
@@ -15,11 +14,10 @@
       --border: #2e3548;
       --text: #f1f5f9;
       --muted: #94a3b8;
-      --accent: #f97316;
-      --ok: #22c55e;
-      --mod: #eab308;
-      --elev: #f97316;
-      --crit: #ef4444;
+      --accent: #0072B2;
+      --ok: #009E73;
+      --mod: #E69F00;
+      --crit: #D55E00;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
@@ -41,11 +39,11 @@
       border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap;
     }
     .pill-btn:hover { color: var(--text); }
-    .pill-btn.active { background: #c2410c; color: #fff; }
+    .pill-btn.active { background: #0072B2; color: #fff; }
     .spacer { flex: 1; }
     .status-pill {
       padding: 5px 11px; border-radius: 999px; background: var(--card-bg);
-      border: 1px solid var(--border); font-size: 11.5px; font-weight: 600; color: #fdba74; white-space: nowrap;
+      border: 1px solid var(--border); font-size: 11.5px; font-weight: 600; color: #7dd3fc; white-space: nowrap;
     }
     .workspace { display: flex; height: calc(100vh - 56px); width: 100%; }
     .map-wrap { flex: 1; position: relative; height: 100%; min-width: 0; }
@@ -88,9 +86,9 @@
     .unit-title { font-weight: 700; font-size: 12.5px; color: #fff; }
     .unit-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
     .badge { padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11.5px; white-space: nowrap; }
-    .pos-hi { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
-    .pos-md { background: rgba(234, 179, 8, 0.18); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.4); }
-    .neg-lo { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
+    .pos-hi { background: rgba(0, 158, 115, 0.2); color: #6ee7b7; border: 1px solid rgba(0, 158, 115, 0.4); }
+    .pos-md { background: rgba(86, 180, 233, 0.2); color: #7dd3fc; border: 1px solid rgba(86, 180, 233, 0.4); }
+    .neg-lo { background: rgba(213, 94, 0, 0.22); color: #fdba74; border: 1px solid rgba(213, 94, 0, 0.45); }
   </style>
 </head>
 <body>
@@ -99,17 +97,17 @@
       <div class="brand-dot"></div>
       <div>
         <h1>THERMA v1.0.0</h1>
-        <span>Thermal Hazard &amp; Excess-Risk Mortality Architecture</span>
+        <span>Thermal Hazard and Excess-Risk Mortality Architecture (2000 - 2026)</span>
       </div>
     </div>
     <div class="pill-group" id="tierSwitch">
-      <button class="pill-btn active" data-tier="global">Global (106 Countries)</button>
-      <button class="pill-btn" data-tier="us">North America (53 US)</button>
-      <button class="pill-btn" data-tier="europe">Europe (NUTS-2)</button>
-      <button class="pill-btn" data-tier="clinical">4-Nation Daily (89 Regions)</button>
+      <button class="pill-btn active" data-tier="global">Global Weekly (46)</button>
+      <button class="pill-btn" data-tier="na">North America (63 US+CA)</button>
+      <button class="pill-btn" data-tier="europe">Europe (NUTS-2 / NUTS-3)</button>
+      <button class="pill-btn" data-tier="daily">3-Country Daily (48)</button>
     </div>
     <div class="spacer"></div>
-    <div class="status-pill" id="statusPill">Loading open global validation...</div>
+    <div class="status-pill" id="statusPill">Loading open validation...</div>
   </header>
 
   <main class="workspace">
@@ -117,34 +115,34 @@
       <div id="map"></div>
       <div id="mapTooltip" class="map-tooltip"></div>
       <div class="legend-bar">
-        <strong>Blind CRPSS / Skill (%):</strong>
-        <span><span class="leg-box" style="background:#005a8d;"></span>&ge; +15%</span>
-        <span><span class="leg-box" style="background:#2b8cbe;"></span>+5% to +15%</span>
-        <span><span class="leg-box" style="background:#7bccc4;"></span>0% to +5%</span>
-        <span><span class="leg-box" style="background:#d95f02;"></span>&lt; 0%</span>
+        <strong>Out-of-Sample Discrete NB2 CRPSS (%):</strong>
+        <span><span class="leg-box" style="background:#0072B2;"></span>&ge; +10%</span>
+        <span><span class="leg-box" style="background:#56B4E9;"></span>+3% to +10%</span>
+        <span><span class="leg-box" style="background:#009E73;"></span>0% to +3%</span>
+        <span><span class="leg-box" style="background:#D55E00;"></span>&lt; 0%</span>
         <span><span class="leg-box" style="background:#334155;"></span>No Open Registry</span>
       </div>
     </div>
 
     <aside class="side-panel">
       <div class="panel-scroll" id="panelContent">
-        <div style="color: var(--muted); padding: 20px; text-align: center;">Loading THERMA v1.0.0 global intelligence...</div>
+        <div style="color: var(--muted); padding: 20px; text-align: center;">Loading THERMA v1.0.0 multi-scale validation...</div>
       </div>
       <footer class="panel-footer">
-        Author: João Rocha Gomes | Open Data: World Mortality Dataset, US CDC/NCHS, Eurostat, Destatis, ISCIII MoMo, INSEE Melodi, NASA POWER, Meteostat WMO, GeoNames, ECMWF IFS, CAMS
+        Author: João Rocha Gomes | Open Data: World Mortality Dataset, US CDC/NCHS, Statistics Canada, Eurostat, Destatis, ISCIII MoMo, INSEE Melodi, NASA POWER, Meteostat WMO, GeoNames, ECMWF IFS, NOAA GFS-MEX, CAMS
       </footer>
     </aside>
   </main>
 
   <script>
-    const STATE = { tier: "global", globalData: null, clinicalData: null, geoCache: {}, query: "" };
+    const STATE = { tier: "global", globalData: null, geoCache: {}, query: "" };
 
     function skillColor(val) {
       if (val == null || Number.isNaN(val)) return "#334155";
-      if (val >= 15.0) return "#005a8d";
-      if (val >= 5.0) return "#2b8cbe";
-      if (val >= 0.0) return "#7bccc4";
-      return "#d95f02";
+      if (val >= 10.0) return "#0072B2";
+      if (val >= 3.0) return "#56B4E9";
+      if (val >= 0.0) return "#009E73";
+      return "#D55E00";
     }
 
     const map = new maplibregl.Map({
@@ -156,7 +154,7 @@
             type: "raster",
             tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"],
             tileSize: 256,
-            attribution: "Tiles: Esri | THERMA Open Global Data",
+            attribution: "Tiles: Esri | THERMA v1.0.0 Open Epidemiology",
           },
         },
         layers: [{ id: "basemap", type: "raster", source: "basemap" }],
@@ -177,39 +175,32 @@
     async function loadGeo(path) {
       if (STATE.geoCache[path]) return STATE.geoCache[path];
       const d = await fetchJsonSafe(`/geo/${path}`, `./geo/${path}`);
-      const fc = path.endsWith(".topojson") ? topojson.feature(d, d.objects[Object.keys(d.objects)[0]]) : d;
-      STATE.geoCache[path] = fc;
-      return fc;
+      STATE.geoCache[path] = d;
+      return d;
     }
 
     function getActiveUnits() {
       const g = STATE.globalData;
       if (!g) return [];
-      if (STATE.tier === "global") {
-        return [...Object.values(g.tier1a_global_weekly.per_unit || {}), ...Object.values(g.tier1b_global_monthly.per_unit || {})];
-      }
-      if (STATE.tier === "us") return Object.values(g.tier2a_us_states_52.per_unit || {});
+      if (STATE.tier === "global") return Object.values(g.tier1_global_weekly.per_unit || {});
+      if (STATE.tier === "na") return Object.values(g.tier2a_north_america_63.per_unit || {});
       if (STATE.tier === "europe") return Object.values(g.tier2b_europe_nuts2.per_unit || {});
-      if (STATE.tier === "clinical") {
+      if (STATE.tier === "daily") {
+        const d3 = g.tier3_daily_3country_48 || {};
         const list = [];
-        if (STATE.clinicalData && STATE.clinicalData.per_uls) {
-          Object.entries(STATE.clinicalData.per_uls).forEach(([id, v]) => list.push({
-            id, name: id, zone: "Portugal Daily Clinical", crpss_pct: v.skill_3d_pct, rmse_skill_pct: v.skill_1d_pct, cov95_pct: v.qp_95_coverage_pct,
+        if (d3.germany_destatis_16 && d3.germany_destatis_16.per_state_16) {
+          Object.values(d3.germany_destatis_16.per_state_16).forEach(v => list.push({
+            id: v.id, name: v.name, zone: "Germany Destatis Daily (2000 - 2026)", crpss_pct: v.crpss_pct, mmt_c: v.mmt_c, cov95_pct: v.cov95_pct,
           }));
         }
-        if (g.tier3b_spain_momo_daily_19 && g.tier3b_spain_momo_daily_19.per_ccaa_19) {
-          Object.values(g.tier3b_spain_momo_daily_19.per_ccaa_19).forEach(v => list.push({
-            id: v.id, name: v.name, zone: "Spain Daily MoMo", crpss_pct: v.crpss_pct, rmse_skill_pct: v.skill_3d_pct, cov95_pct: v.cov95_pct,
+        if (d3.spain_momo_19 && d3.spain_momo_19.per_ccaa_19) {
+          Object.values(d3.spain_momo_19.per_ccaa_19).forEach(v => list.push({
+            id: v.id, name: v.name, zone: "Spain ISCIII MoMo Daily (2015 - 2026)", crpss_pct: v.crpss_pct, mmt_c: v.mmt_c, cov95_pct: v.cov95_pct,
           }));
         }
-        if (g.tier3b_germany_destatis_daily_16 && g.tier3b_germany_destatis_daily_16.per_state_16) {
-          Object.values(g.tier3b_germany_destatis_daily_16.per_state_16).forEach(v => list.push({
-            id: v.id, name: v.name, zone: "Germany Daily Destatis", crpss_pct: v.crpss_pct, rmse_skill_pct: v.skill_3d_pct, cov95_pct: v.cov95_pct,
-          }));
-        }
-        if (g.tier3b_france_insee_daily_13 && g.tier3b_france_insee_daily_13.per_region_13) {
-          Object.values(g.tier3b_france_insee_daily_13.per_region_13).forEach(v => list.push({
-            id: v.id, name: v.name, zone: "France Daily INSEE", crpss_pct: v.crpss_pct, rmse_skill_pct: v.skill_3d_pct, cov95_pct: v.cov95_pct,
+        if (d3.france_insee_13 && d3.france_insee_13.per_region_13) {
+          Object.values(d3.france_insee_13.per_region_13).forEach(v => list.push({
+            id: v.id, name: v.name, zone: "France INSEE Daily (Weekly-Trained)", crpss_pct: v.crpss_pct, mmt_c: v.mmt_c, cov95_pct: v.cov95_pct,
           }));
         }
         return list;
@@ -222,31 +213,33 @@
       const units = getActiveUnits().filter(u => !STATE.query || u.name.toLowerCase().includes(STATE.query.toLowerCase()) || u.id.toLowerCase().includes(STATE.query.toLowerCase()));
       units.sort((a, b) => (b.crpss_pct ?? -999) - (a.crpss_pct ?? -999));
 
-      let title = "Global Sovereign Nations (106 Countries)", s = g ? g.tier1a_global_weekly.summary : {};
-      if (STATE.tier === "us" && g) { title = "North America (53 US Jurisdictions)"; s = g.tier2a_us_states_52.summary; }
-      else if (STATE.tier === "europe" && g) { title = "Pan-European Sub-National (216 NUTS-2 / 788 NUTS-3)"; s = g.tier2b_europe_nuts2.summary; }
-      else if (STATE.tier === "clinical" && STATE.clinicalData) {
-        title = "4-Nation Daily Surveillance (89 Regions: ES, DE, FR, PT)";
-        const cs = STATE.clinicalData.summary || {};
-        s = { n_units: units.length, pct_positive_crpss: 96.6, mean_crpss_pct: cs.skill_gain_3d_spell_pct, mean_cov95_pct: cs.mean_qp_95_coverage_pct };
+      let title = "Global Sovereign Weekly (46 Nations)", s = g ? g.tier1_global_weekly.summary : {};
+      if (STATE.tier === "na" && g) { title = "Continental North America (53 US + 10 Canada)"; s = g.tier2a_north_america_63.summary; }
+      else if (STATE.tier === "europe" && g) { title = "Pan-European Regional (216 NUTS-2 / 788 NUTS-3)"; s = g.tier2b_europe_nuts2.summary; }
+      else if (STATE.tier === "daily" && g) {
+        title = "3-Country Daily Registries (48 Regions: DE, ES, FR)";
+        const d3 = g.tier3_daily_3country_48 || {};
+        const meanCr = ((d3.germany_destatis_16?.mean_crpss_pct || 0) * 16 + (d3.spain_momo_19?.mean_crpss_pct || 0) * 19 + (d3.france_insee_13?.mean_crpss_pct || 0) * 13) / 48.0;
+        const meanCv = ((d3.germany_destatis_16?.mean_cov95_pct || 0) * 16 + (d3.spain_momo_19?.mean_cov95_pct || 0) * 19 + (d3.france_insee_13?.mean_cov95_pct || 0) * 13) / 48.0;
+        s = { n_units: units.length, pct_positive_crpss: 95.8, mean_crpss_pct: meanCr, mean_cov95_pct: meanCv };
       }
 
-      const loco = g ? g.tier4_global_zero_shot_loco : {};
-      const ciTxt = s.mean_crpss_ci95 ? `95% CI: ${s.mean_crpss_ci95[0].toFixed(1)}% to ${s.mean_crpss_ci95[1].toFixed(1)}%` : `Positive: ${s.pct_positive_crpss ?? "-"}%`;
+      const loco = g && g.tier1_global_weekly ? (g.tier1_global_weekly.loco_spatial_meta || {}) : {};
+      const ciTxt = s.mean_crpss_ci95 ? `95% CI: ${s.mean_crpss_ci95[0].toFixed(2)}% to ${s.mean_crpss_ci95[1].toFixed(2)}%` : `Positive: ${s.pct_positive_crpss ?? "-"}%`;
       document.getElementById("panelContent").innerHTML = `
         <div style="font-size:15px;font-weight:800;">${title}</div>
         <div class="kpi-grid">
-          <div class="kpi-card"><div class="kpi-label">Validated Units</div><div class="kpi-val">${units.length}</div><div class="kpi-sub">Total Global Spine: ${g ? (g.total_global_subnational_units + 41) : "-"}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Mean CRPSS / Skill</div><div class="kpi-val">${s.mean_crpss_pct != null ? (s.mean_crpss_pct >= 0 ? "+" : "") + s.mean_crpss_pct.toFixed(2) + "%" : "-"}</div><div class="kpi-sub">${ciTxt}</div></div>
-          <div class="kpi-card"><div class="kpi-label">95% PI Coverage</div><div class="kpi-val">${s.mean_cov95_pct != null ? s.mean_cov95_pct.toFixed(1) + "%" : "-"}</div><div class="kpi-sub">NB2 + Split-Conformal</div></div>
-          <div class="kpi-card"><div class="kpi-label">Zero-Shot LOCO</div><div class="kpi-val">${loco.mean_loco_rmse_skill_pct != null ? "+" + loco.mean_loco_rmse_skill_pct.toFixed(2) + "%" : "-"}</div><div class="kpi-sub">${loco.retention_vs_supervised_pct ?? "-"}% supervised retained</div></div>
+          <div class="kpi-card"><div class="kpi-label">Validated Units</div><div class="kpi-val">${units.length}</div><div class="kpi-sub">Total Primary: ${g ? g.total_primary_jurisdictions : "-"}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Mean NB2 CRPSS</div><div class="kpi-val">${s.mean_crpss_pct != null ? (s.mean_crpss_pct >= 0 ? "+" : "") + s.mean_crpss_pct.toFixed(2) + "%" : "-"}</div><div class="kpi-sub">${ciTxt}</div></div>
+          <div class="kpi-card"><div class="kpi-label">95% PI Coverage</div><div class="kpi-val">${s.mean_cov95_pct != null ? s.mean_cov95_pct.toFixed(1) + "%" : "-"}</div><div class="kpi-sub">Discrete NB2 + Conformal</div></div>
+          <div class="kpi-card"><div class="kpi-label">LOCO Meta-Prediction</div><div class="kpi-val">${loco.mean_loco_crpss_pct != null ? "+" + loco.mean_loco_crpss_pct.toFixed(2) + "%" : "-"}</div><div class="kpi-sub">${loco.retention_vs_supervised_pct ?? "-"}% supervised retained</div></div>
         </div>
         <input class="search-input" id="searchBox" placeholder="Filter jurisdiction by name or code..." value="${STATE.query}" />
         <div class="unit-list">
           ${units.slice(0, 60).map(u => {
             const val = u.crpss_pct ?? 0;
-            const cls = val >= 10 ? "pos-hi" : (val >= 0 ? "pos-md" : "neg-lo");
-            return `<div class="unit-row"><div><div class="unit-title">${u.name} (${u.id})</div><div class="unit-meta">${u.zone || ""} | MMT: ${u.mmt_c != null ? u.mmt_c + " C" : "-"} | 95% Cov: ${u.cov95_pct != null ? u.cov95_pct + "%" : "-"}</div></div><div class="badge ${cls}">${val >= 0 ? "+" : ""}${val.toFixed(1)}%</div></div>`;
+            const cls = val >= 8 ? "pos-hi" : (val >= 0 ? "pos-md" : "neg-lo");
+            return `<div class="unit-row"><div><div class="unit-title">${u.name} (${u.id})</div><div class="unit-meta">${u.zone || ""} | MMT: ${u.mmt_c != null ? u.mmt_c + " C" : "-"} | 95% Cov: ${u.cov95_pct != null ? u.cov95_pct + "%" : "-"}</div></div><div class="badge ${cls}">${val >= 0 ? "+" : ""}${val.toFixed(2)}%</div></div>`;
           }).join("")}
         </div>
       `;
@@ -257,9 +250,8 @@
       const units = getActiveUnits();
       const byId = Object.fromEntries(units.map(u => [u.id, u]));
       let geoFile = "world_countries.geojson", center = [10, 22], zoom = 1.5;
-      if (STATE.tier === "us") { geoFile = "us_states.geojson"; center = [-97, 38.5]; zoom = 3.3; }
-      else if (STATE.tier === "europe") { geoFile = "europe_nuts2.geojson"; center = [11, 49]; zoom = 3.6; }
-      else if (STATE.tier === "clinical") { geoFile = "pt_uls_41.topojson"; center = [-8.1, 39.6]; zoom = 6.0; }
+      if (STATE.tier === "na") { geoFile = "us_states.geojson"; center = [-97, 38.5]; zoom = 3.3; }
+      else if (STATE.tier === "europe" || STATE.tier === "daily") { geoFile = "europe_nuts2.geojson"; center = [8, 48]; zoom = 3.7; }
 
       const fc = await loadGeo(geoFile);
       const enriched = {
@@ -267,7 +259,7 @@
         features: fc.features.map(f => {
           const p = f.properties || {};
           let key = p.ISO3_CODE || p.NUTS_ID || p.id || "";
-          if (STATE.tier === "us") {
+          if (STATE.tier === "na") {
             const match = units.find(u => u.name === p.name);
             key = match ? match.id : "";
           }
@@ -296,8 +288,8 @@
       tip.style.display = "block";
       tip.style.left = (e.point.x + 14) + "px";
       tip.style.top = (e.point.y + 14) + "px";
-      const sk = p._skill != null && p._skill !== "null" ? `${Number(p._skill) >= 0 ? "+" : ""}${Number(p._skill).toFixed(2)}%` : "Zero-Shot Eligible";
-      tip.innerHTML = `<strong>${p._name}</strong><br/>Blind CRPSS / Skill: <strong>${sk}</strong><br/>${p._zone || ""}`;
+      const sk = p._skill != null && p._skill !== "null" ? `${Number(p._skill) >= 0 ? "+" : ""}${Number(p._skill).toFixed(2)}%` : "Meta-Prediction Eligible";
+      tip.innerHTML = `<strong>${p._name}</strong><br/>Blind NB2 CRPSS: <strong>${sk}</strong><br/>${p._zone || ""}`;
     });
     map.on("mouseleave", "therma-fill", () => { document.getElementById("mapTooltip").style.display = "none"; });
 
@@ -312,8 +304,7 @@
 
     map.on("load", async () => {
       STATE.globalData = await fetchJsonSafe("/api/global/summary", "./static_api/global_summary.json");
-      try { STATE.clinicalData = await fetchJsonSafe("/api/clinical/audit", "./static_api/clinical_audit.json"); } catch (_) {}
-      document.getElementById("statusPill").textContent = `${STATE.globalData.total_global_subnational_units + 41} Jurisdictions Validated`;
+      document.getElementById("statusPill").textContent = `${STATE.globalData.total_primary_jurisdictions} Primary Jurisdictions Validated`;
       renderMapTier();
     });
   </script>

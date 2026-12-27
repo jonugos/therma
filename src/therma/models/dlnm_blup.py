@@ -434,50 +434,76 @@ def build_daily_biophysical_cross_basis(
     train_warm_mask: np.ndarray,
     early_warm_mask: np.ndarray,
     frozen_meta: Optional[Dict[str, Any]] = None,
+    t2mdew: Optional[np.ndarray] = None,
+    solar_mj: Optional[np.ndarray] = None,
+    wspd_kmh: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Construct the unified 6-column daily biophysical heat-mortality cross-basis relative to empirical MMT_i:
-    [0] acute_heat (0-3d supra-MMT Tmean / 5)
-    [1] extreme_curvature (0-3d supra-P88 Tmax^1.2 / 5)
-    [2] humid_wetbulb (dry-heat-orthogonalized 0-3d supra-P85 Twb_max / 3)
-    [3] tropical_nights (dry-heat-orthogonalized 0-3d supra-P85 nocturnal Tmin / 3)
-    [4] acclim_30d (dry-heat-orthogonalized supra-MMT 30-day acclimatization interaction, weighted in early season)
-    [5] harvesting_6_21d (negated 6-21d lagged heatwave shock above P85 / 5; orthogonal to baseline warmth)
+    """Construct the nested 6-column daily biophysical heat-mortality cross-basis:
+    [0] acute_mmt (0-3d lag mean of supra-MMT Tavg / 5; Stage-0 mortality-derived MMT)
+    [1] tmax_curv (0-3d lag mean of supra-P88 Tmax^1.2 / 5)
+    [2] night_ehf (dry-heat-orthogonalized 0.55 * 0-3d nocturnal Tmin excess + 0.45 * 1-6d heat-dome EHF storage)
+    [3] humid_rad_stag (dry-heat-orthogonalized 0-3d observed vapour pressure + shortwave solar load
+        + calm-wind stagnation + wet-bulb Twb excess above dry heat)
+    [4] acclim_30d (dry-heat-orthogonalized 0-3d supra-MMT * causal 30-day thermal anomaly, upweighted early season)
+    [5] harvesting_6_21d (negated 6-21d lagged heatwave shock above max(MMT+1.5, P85) / 5; non-negative coeff => <= 0)
+    Note: meta also stores p75_tmax_c and p90_tmax_c for nested 'Just Max Temp' M1/M2/M3 comparators.
     """
     tw = train_warm_mask if int(np.sum(train_warm_mask)) >= 60 else np.ones(len(tavg), dtype=bool)
+    td = np.asarray(t2mdew, dtype=float) if t2mdew is not None else (tmin - 2.0)
+    td = np.where(np.isfinite(td), td, tmin - 2.0)
+    sol = np.asarray(solar_mj, dtype=float) if solar_mj is not None else np.full(len(tavg), 20.0, dtype=float)
+    sol = np.where(np.isfinite(sol), sol, 20.0)
+    ws = np.asarray(wspd_kmh, dtype=float) if wspd_kmh is not None else np.full(len(tavg), 10.0, dtype=float)
+    ws = np.where(np.isfinite(ws), ws, 10.0)
+
+    ea_hpa = 6.112 * np.exp((17.67 * td) / np.maximum(td + 243.5, 50.0))
+    u2 = np.clip(ws / 3.6, 0.3, 18.0)
+    q_rad = np.maximum(0.0, sol - 16.0) * 0.18
+
     if frozen_meta is not None:
-        p85_ta = float(frozen_meta["p85_tavg_c"])
+        p75_tx = float(frozen_meta["p75_tmax_c"])
+        p88_tx = float(frozen_meta.get("p88_tmax_c", frozen_meta["p90_tmax_c"]))
         p90_tx = float(frozen_meta["p90_tmax_c"])
-        p85_twb = float(frozen_meta["p85_twb_c"])
+        p85_ta = float(frozen_meta["p85_tavg_c"])
+        p82_twb = float(frozen_meta["p82_twb_c"])
         tn_thr = float(frozen_meta["tn_thr_c"])
+        p72_hr = float(frozen_meta.get("p72_hr", frozen_meta.get("p70_hr", 0.0)))
     else:
+        p75_tx = float(np.nanpercentile(tmax[tw], 75))
+        p88_tx = float(np.nanpercentile(tmax[tw], 88))
+        p90_tx = float(np.nanpercentile(tmax[tw], 90))
         p85_ta = float(np.nanpercentile(tavg[tw], 85))
-        p90_tx = float(np.nanpercentile(tmax[tw], 88))
-        p85_twb = float(np.nanpercentile(twb_max[tw], 85))
-        p85_tn = float(np.nanpercentile(tmin[tw], 85))
-        tn_thr = max(19.0, p85_tn)
+        p82_twb = float(np.nanpercentile(twb_max[tw], 82))
+        tn_thr = max(18.0, float(np.nanpercentile(tmin[tw], 80)))
+        hr_tmp = np.maximum(0.0, 0.33 * ea_hpa - 0.70 * u2 + q_rad - 2.0) + 0.5 * np.maximum(0.0, twb_max - p82_twb)
+        p72_hr = float(np.nanpercentile(hr_tmp[tw], 72))
 
     exc_mmt = np.maximum(0.0, tavg - float(mmt_c))
     exc_hw = np.maximum(0.0, tavg - max(float(mmt_c) + 1.5, p85_ta))
-    x0 = _lag_mean(exc_mmt, 0, 3) / 5.0
-    x1 = _lag_mean(np.power(np.maximum(0.0, tmax - p90_tx), 1.2), 0, 3) / 5.0
-    r2 = _lag_mean(np.maximum(0.0, twb_max - p85_twb), 0, 3) / 3.0
-    r3 = _lag_mean(np.maximum(0.0, tmin - tn_thr), 0, 3) / 3.0
+
+    x0 = _lag_mean(exc_mmt / 5.0, 0, 3)
+    x1 = _lag_mean(np.power(np.maximum(0.0, tmax - p88_tx), 1.2) / 5.0, 0, 3)
+
+    noc = _lag_mean(np.maximum(0.0, tmin - tn_thr) / 3.0, 0, 3)
+    ehf_cum = _lag_mean(exc_mmt / 5.0, 1, 6) * (0.60 + 0.40 * noc)
+    r2 = 0.55 * noc + 0.45 * ehf_cum
+
+    hr_raw = np.maximum(0.0, 0.33 * ea_hpa - 0.70 * u2 + q_rad - 2.0) + 0.5 * np.maximum(0.0, twb_max - p82_twb)
+    r3 = _lag_mean(np.maximum(0.0, hr_raw - p72_hr) / 3.0, 0, 3)
+
     t_roll30 = pd.Series(tavg).shift(1).rolling(30, min_periods=10).mean().bfill().to_numpy(dtype=float)
     early_w = np.where(early_warm_mask, 1.35, 1.00)
     r4 = _lag_mean((exc_mmt / 5.0) * (np.maximum(0.0, tavg - t_roll30) / 5.0) * early_w, 0, 3)
 
-    # Strictly causal training-window orthogonalization of secondary biophysical modifiers against [1, x0, x1]
     A_all = np.column_stack([np.ones(len(x0)), x0, x1])
-    if frozen_meta is not None and "orth_coefs" in frozen_meta:
-        c2 = np.asarray(frozen_meta["orth_coefs"][0], dtype=float)
-        c3 = np.asarray(frozen_meta["orth_coefs"][1], dtype=float)
-        c4 = np.asarray(frozen_meta["orth_coefs"][2], dtype=float)
+    if frozen_meta is not None and "orth_c2" in frozen_meta and "orth_c3" in frozen_meta and "orth_c4" in frozen_meta:
+        c2 = np.asarray(frozen_meta["orth_c2"], dtype=float)
+        c3 = np.asarray(frozen_meta["orth_c3"], dtype=float)
+        c4 = np.asarray(frozen_meta["orth_c4"], dtype=float)
     else:
-        A_dry = A_all[tw]
-        c2 = np.linalg.lstsq(A_dry, r2[tw], rcond=None)[0]
-        c3 = np.linalg.lstsq(A_dry, r3[tw], rcond=None)[0]
-        c4 = np.linalg.lstsq(A_dry, r4[tw], rcond=None)[0]
-
+        c2 = np.linalg.lstsq(A_all[tw], r2[tw], rcond=None)[0]
+        c3 = np.linalg.lstsq(A_all[tw], r3[tw], rcond=None)[0]
+        c4 = np.linalg.lstsq(A_all[tw], r4[tw], rcond=None)[0]
     x2 = np.maximum(0.0, r2 - A_all @ c2)
     x3 = np.maximum(0.0, r3 - A_all @ c3)
     x4 = np.maximum(0.0, r4 - A_all @ c4)
@@ -485,10 +511,15 @@ def build_daily_biophysical_cross_basis(
 
     X = np.column_stack([x0, x1, x2, x3, x4, x5])
     meta: Dict[str, Any] = {
+        "p75_tmax_c": round(p75_tx, 2),
         "p85_tavg_c": round(p85_ta, 2),
+        "p88_tmax_c": round(p88_tx, 2),
         "p90_tmax_c": round(p90_tx, 2),
-        "p85_twb_c": round(p85_twb, 2),
+        "p82_twb_c": round(p82_twb, 2),
         "tn_thr_c": round(tn_thr, 2),
-        "orth_coefs": [c2.tolist(), c3.tolist(), c4.tolist()],
+        "p72_hr": round(p72_hr, 3),
+        "orth_c2": c2.tolist(),
+        "orth_c3": c3.tolist(),
+        "orth_c4": c4.tolist(),
     }
     return X, meta
