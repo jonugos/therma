@@ -31,6 +31,7 @@ METEOSTAT_DAILY_DIR = GLOBAL_CACHE_DIR / "meteostat_daily"
 WORLD_MORTALITY_URL = "https://raw.githubusercontent.com/akarlinsky/world_mortality/main/world_mortality.csv"
 EUROSTAT_BASE = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data"
 GISCO_CNTR_URL = "https://gisco-services.ec.europa.eu/distribution/v2/countries/geojson/CNTR_RG_60M_2020_4326.geojson"
+GISCO_NUTS1_URL = "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_20M_2021_4326_LEVL_1.geojson"
 GISCO_NUTS2_URL = "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_20M_2021_4326_LEVL_2.geojson"
 GISCO_NUTS3_URL = "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_60M_2021_4326_LEVL_3.geojson"
 US_STATES_GEOJSON_URL = "https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/data/geojson/us-states.json"
@@ -41,7 +42,12 @@ GEONAMES_CITIES15000_URL = "https://download.geonames.org/export/dump/cities1500
 CDC_3YF8_URL = "https://data.cdc.gov/resource/3yf8-kanr.json"
 CDC_MUZY_URL = "https://data.cdc.gov/resource/muzy-jte6.json"
 CDC_R8KW_URL = "https://data.cdc.gov/resource/r8kw-7aab.json"
+CDC_AGE_URL = "https://data.cdc.gov/resource/y5bj-9g5w.json"
 SPAIN_MOMO_DAILY_URL = "https://momo.isciii.es/public/momo/data"
+DESTATIS_HIST_URL = "https://www.destatis.de/static/DE/dokumente/5126108209005_SB.xlsx"
+DESTATIS_CURR_URL = "https://www.destatis.de/DE/Themen/Gesellschaft-Umwelt/Bevoelkerung/Sterbefaelle-Lebenserwartung/Publikationen/Downloads-Sterbefaelle/statistischer-bericht-sterbefaelle-tage-wochen-monate-aktuell-5126109.xlsx?__blob=publicationFile"
+NASA_POWER_URL = "https://power.larc.nasa.gov/api/temporal/daily/point"
+OPENMETEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 OPENMETEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 OPENMETEO_ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 OPENMETEO_PREVIOUS_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
@@ -114,10 +120,11 @@ def _haversine_km_vec(lat1: float, lon1: float, lat2: np.ndarray, lon2: np.ndarr
 
 
 def fetch_gisco_boundaries(force: bool = False) -> Dict[str, Dict[str, Any]]:
-    """Fetch and cache public-domain GeoJSONs for World Countries, Europe NUTS-2, Europe NUTS-3, and US States."""
+    """Fetch and cache public-domain GeoJSONs for World Countries, Europe NUTS-1/2/3, and US States."""
     _ensure_dirs()
     targets = {
         "world": (GISCO_CNTR_URL, DATA_GEO_DIR / "world_countries.geojson"),
+        "nuts1": (GISCO_NUTS1_URL, DATA_GEO_DIR / "europe_nuts1.geojson"),
         "nuts2": (GISCO_NUTS2_URL, DATA_GEO_DIR / "europe_nuts2.geojson"),
         "nuts3": (GISCO_NUTS3_URL, DATA_GEO_DIR / "europe_nuts3.geojson"),
         "us_states": (US_STATES_GEOJSON_URL, DATA_GEO_DIR / "us_states.geojson"),
@@ -788,6 +795,298 @@ def fetch_france_insee_daily(force: bool = False) -> pd.DataFrame:
     return out
 
 
+GERMANY_BUNDESLAND_META: Dict[str, Dict[str, Any]] = {
+    "DE-BW": {"destatis": "Baden-Württemberg", "name": "Baden-Wuerttemberg", "nuts1": "DE1", "lat": 48.78, "lon": 9.18, "is_island": False},
+    "DE-BY": {"destatis": "Bayern", "name": "Bayern", "nuts1": "DE2", "lat": 48.14, "lon": 11.58, "is_island": False},
+    "DE-BE": {"destatis": "Berlin", "name": "Berlin", "nuts1": "DE3", "lat": 52.52, "lon": 13.40, "is_island": False},
+    "DE-BB": {"destatis": "Brandenburg", "name": "Brandenburg", "nuts1": "DE4", "lat": 52.40, "lon": 13.06, "is_island": False},
+    "DE-HB": {"destatis": "Bremen", "name": "Bremen", "nuts1": "DE5", "lat": 53.08, "lon": 8.80, "is_island": False},
+    "DE-HH": {"destatis": "Hamburg", "name": "Hamburg", "nuts1": "DE6", "lat": 53.55, "lon": 9.99, "is_island": False},
+    "DE-HE": {"destatis": "Hessen", "name": "Hessen", "nuts1": "DE7", "lat": 50.11, "lon": 8.68, "is_island": False},
+    "DE-MV": {"destatis": "Mecklenburg-Vorpommern", "name": "Mecklenburg-Vorpommern", "nuts1": "DE8", "lat": 54.09, "lon": 12.14, "is_island": False},
+    "DE-NI": {"destatis": "Niedersachsen", "name": "Niedersachsen", "nuts1": "DE9", "lat": 52.37, "lon": 9.73, "is_island": False},
+    "DE-NW": {"destatis": "Nordrhein-Westfalen", "name": "Nordrhein-Westfalen", "nuts1": "DEA", "lat": 50.94, "lon": 6.96, "is_island": False},
+    "DE-RP": {"destatis": "Rheinland-Pfalz", "name": "Rheinland-Pfalz", "nuts1": "DEB", "lat": 50.00, "lon": 8.27, "is_island": False},
+    "DE-SL": {"destatis": "Saarland", "name": "Saarland", "nuts1": "DEC", "lat": 49.24, "lon": 6.99, "is_island": False},
+    "DE-SN": {"destatis": "Sachsen", "name": "Sachsen", "nuts1": "DED", "lat": 51.05, "lon": 13.74, "is_island": False},
+    "DE-ST": {"destatis": "Sachsen-Anhalt", "name": "Sachsen-Anhalt", "nuts1": "DEE", "lat": 52.13, "lon": 11.63, "is_island": False},
+    "DE-SH": {"destatis": "Schleswig-Holstein", "name": "Schleswig-Holstein", "nuts1": "DEF", "lat": 54.32, "lon": 10.12, "is_island": False},
+    "DE-TH": {"destatis": "Thüringen", "name": "Thueringen", "nuts1": "DEG", "lat": 50.98, "lon": 11.03, "is_island": False},
+}
+
+
+def fetch_germany_destatis_daily(force: bool = False) -> pd.DataFrame:
+    """Fetch Germany's official Federal Statistical Office (Destatis) continuous daily mortality archive
+    across all 16 Federal States (Bundeslaender) + Germany National (2014 - 2026) with right-censoring detection."""
+    import re as _re
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "germany_destatis_daily.parquet"
+    if path.exists() and not force:
+        return pd.read_parquet(path)
+
+    name_to_uid = {m["destatis"].lower(): uid for uid, m in GERMANY_BUNDESLAND_META.items()}
+    name_to_uid["deutschland"] = "DE-NAT"
+    dt_pat = _re.compile(r"^(\d{2})\.(\d{2})\.$")
+
+    def _parse_sheet(xl: pd.ExcelFile, sheet: str, min_yr: int = 2014) -> List[Tuple[str, str, float]]:
+        df_s = xl.parse(sheet)
+        yr_col = "Jahre" if "Jahre" in df_s.columns else "Jahr"
+        out_rows: List[Tuple[str, str, float]] = []
+        for _, r in df_s.iterrows():
+            geb = str(r.get("Gebiet") or "").strip().lower()
+            uid = name_to_uid.get(geb)
+            if not uid:
+                continue
+            yr_v = pd.to_numeric(r.get(yr_col), errors="coerce")
+            if pd.isna(yr_v) or int(yr_v) < min_yr:
+                continue
+            sd = str(r.get("Sterbedatum") or "").strip()
+            m_dt = dt_pat.match(sd)
+            if not m_dt:
+                continue
+            dd, mm = m_dt.group(1), m_dt.group(2)
+            val = pd.to_numeric(r.get("Sterbefaelle"), errors="coerce")
+            if pd.isna(val) or float(val) < 0:
+                continue
+            d_str = f"{int(yr_v):04d}-{mm}-{dd}"
+            try:
+                pd.Timestamp(d_str)
+            except Exception:
+                continue
+            out_rows.append((uid, d_str, float(val)))
+        return out_rows
+
+    all_rows: List[Tuple[str, str, float]] = []
+    r_hist = requests.get(DESTATIS_HIST_URL, timeout=45)
+    r_hist.raise_for_status()
+    xl_h = pd.ExcelFile(io.BytesIO(r_hist.content))
+    all_rows.extend(_parse_sheet(xl_h, "csv-12613-08", min_yr=2014))
+    all_rows.extend(_parse_sheet(xl_h, "csv-12613-01", min_yr=2014))
+
+    r_curr = requests.get(DESTATIS_CURR_URL, timeout=45)
+    r_curr.raise_for_status()
+    xl_c = pd.ExcelFile(io.BytesIO(r_curr.content))
+    all_rows.extend(_parse_sheet(xl_c, "csv-12613-07", min_yr=2021))
+    all_rows.extend(_parse_sheet(xl_c, "csv-12613-b01", min_yr=2021))
+
+    df = pd.DataFrame(all_rows, columns=["unit_id", "date", "deaths_total"])
+    if df.empty:
+        return df
+    df = df.sort_values(["unit_id", "date"]).drop_duplicates(subset=["unit_id", "date"], keep="last").reset_index(drop=True)
+
+    max_d = pd.to_datetime(df["date"]).max()
+    prov = np.zeros(len(df), dtype=bool)
+    for _, idx_grp in df.groupby("unit_id").groups.items():
+        sub_d = df.loc[idx_grp, "deaths_total"].to_numpy(dtype=float)
+        sub_t = pd.to_datetime(df.loc[idx_grp, "date"]).to_numpy()
+        med14 = pd.Series(sub_d).shift(1).rolling(14, min_periods=5).median().to_numpy(dtype=float)
+        for k_i, orig_i in enumerate(idx_grp):
+            age_days = (max_d - pd.Timestamp(sub_t[k_i])).days
+            if age_days <= 4 or (age_days <= 21 and np.isfinite(med14[k_i]) and sub_d[k_i] < 0.78 * med14[k_i]):
+                prov[orig_i] = True
+    df["is_provisional"] = prov
+    df["deaths_raw_total"] = df["deaths_total"]
+    df.loc[df["is_provisional"], "deaths_total"] = np.nan
+    df.to_parquet(path, index=False)
+    return df
+
+
+def fetch_us_cdc_elderly_weekly(force: bool = False) -> pd.DataFrame:
+    """Fetch official US CDC/NCHS weekly age-stratified mortality (53 US jurisdictions: >= 65y, >= 75y, >= 85y)."""
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "us_cdc_elderly_weekly.parquet"
+    if path.exists() and not force:
+        return pd.read_parquet(path)
+
+    rows: List[Dict[str, Any]] = []
+    offset = 0
+    where_q = "type='Predicted (weighted)' AND age_group in ('65-74 years','75-84 years','85 years and older')"
+    while True:
+        r = requests.get(
+            CDC_AGE_URL,
+            params={"$select": "jurisdiction,week_ending_date,age_group,number_of_deaths", "$where": where_q, "$limit": 50000, "$offset": offset},
+            timeout=35,
+        )
+        r.raise_for_status()
+        batch = r.json()
+        if not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < 50000:
+            break
+        offset += 50000
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df = df[df["jurisdiction"].isin(US_STATE_NAME_TO_CODE.keys())].copy()
+    df["unit_id"] = "US-" + df["jurisdiction"].map(US_STATE_NAME_TO_CODE)
+    df["end_date"] = pd.to_datetime(df["week_ending_date"], errors="coerce")
+    df["deaths"] = pd.to_numeric(df["number_of_deaths"], errors="coerce")
+    df = df.dropna(subset=["end_date", "deaths"])
+    thu = df["end_date"] - pd.Timedelta(days=2)
+    iso = thu.dt.isocalendar()
+    df["time_key"] = [f"{int(y):04d}-W{int(w):02d}" for y, w in zip(iso["year"], iso["week"])]
+    piv = df.pivot_table(index=["unit_id", "time_key"], columns="age_group", values="deaths", aggfunc="last").reset_index()
+    piv["deaths_85p"] = piv.get("85 years and older", np.nan)
+    piv["deaths_75p"] = piv[["75-84 years", "85 years and older"]].sum(axis=1, min_count=2)
+    piv["deaths_65p"] = piv[["65-74 years", "75-84 years", "85 years and older"]].sum(axis=1, min_count=3)
+    out = piv[["unit_id", "time_key", "deaths_65p", "deaths_75p", "deaths_85p"]].sort_values(["unit_id", "time_key"]).reset_index(drop=True)
+    out.to_parquet(path, index=False)
+    return out
+
+
+_OPENMETEO_STITCH_CACHE: Optional[Dict[str, pd.DataFrame]] = None
+
+
+def sync_openmeteo_2026_station_stitch(stations_df: pd.DataFrame, station_ids: List[str], force: bool = False) -> Dict[str, pd.DataFrame]:
+    """Fetch and cache 2026 daily weather (plus observed RH & solar radiation) for active WMO stations via Open-Meteo ERA5/IFS
+    so all global, US, European, and 4-nation daily stations extend seamlessly through Dec 2026."""
+    global _OPENMETEO_STITCH_CACHE
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "openmeteo_2026_station_stitch.parquet"
+    if path.exists() and not force:
+        if _OPENMETEO_STITCH_CACHE is None:
+            df_st = pd.read_parquet(path)
+            _OPENMETEO_STITCH_CACHE = {str(sid): grp.drop(columns=["station_id"]).reset_index(drop=True) for sid, grp in df_st.groupby("station_id")}
+        return _OPENMETEO_STITCH_CACHE
+
+    sub_st = stations_df[stations_df["id"].isin(set(station_ids))].drop_duplicates("id").reset_index(drop=True)
+    rows: List[pd.DataFrame] = []
+    batch_sz = 25
+    for i in range(0, len(sub_st), batch_sz):
+        chunk = sub_st.iloc[i : i + batch_sz]
+        lats = ",".join(f"{float(v):.3f}" for v in chunk["lat"])
+        lons = ",".join(f"{float(v):.3f}" for v in chunk["lon"])
+        js = None
+        for attempt in range(3):
+            try:
+                r = requests.get(
+                    OPENMETEO_ARCHIVE_URL,
+                    params={
+                        "latitude": lats, "longitude": lons,
+                        "start_date": "2026-01-01", "end_date": "2026-12-20",
+                        "daily": "temperature_2m_mean,temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean,wind_speed_10m_max,shortwave_radiation_sum",
+                        "timezone": "UTC",
+                    },
+                    timeout=35,
+                )
+                if r.status_code == 429:
+                    if attempt < 2:
+                        logger.warning("Open-Meteo archive minutely 429 at batch %d; waiting 62s...", i // batch_sz)
+                        time.sleep(62)
+                        continue
+                    logger.warning("Open-Meteo archive 429 persisted; saving %d stitched station frames so far.", len(rows))
+                    break
+                r.raise_for_status()
+                js = r.json()
+                break
+            except requests.exceptions.RequestException:
+                time.sleep(4)
+        if js is None:
+            if len(rows) > 0:
+                break
+            continue
+        items = js if isinstance(js, list) else [js]
+        for (_, srow), loc in zip(chunk.iterrows(), items):
+            dl = loc.get("daily") or {}
+            tms = dl.get("time") or []
+            if not tms:
+                continue
+            rows.append(pd.DataFrame({
+                "station_id": str(srow["id"]),
+                "date": tms,
+                "tavg": pd.to_numeric(pd.Series(dl.get("temperature_2m_mean")), errors="coerce"),
+                "tmax": pd.to_numeric(pd.Series(dl.get("temperature_2m_max")), errors="coerce"),
+                "tmin": pd.to_numeric(pd.Series(dl.get("temperature_2m_min")), errors="coerce"),
+                "rh_mean": pd.to_numeric(pd.Series(dl.get("relative_humidity_2m_mean")), errors="coerce"),
+                "wspd": pd.to_numeric(pd.Series(dl.get("wind_speed_10m_max")), errors="coerce").fillna(10.0),
+                "solar_mj": pd.to_numeric(pd.Series(dl.get("shortwave_radiation_sum")), errors="coerce"),
+                "prcp": 0.0,
+            }))
+        time.sleep(2.2)
+
+    if rows:
+        full_df = pd.concat(rows, ignore_index=True).dropna(subset=["tavg"]).reset_index(drop=True)
+        full_df.to_parquet(path, index=False)
+        _OPENMETEO_STITCH_CACHE = {str(sid): grp.drop(columns=["station_id"]).reset_index(drop=True) for sid, grp in full_df.groupby("station_id")}
+    else:
+        _OPENMETEO_STITCH_CACHE = {}
+    return _OPENMETEO_STITCH_CACHE
+
+
+def fetch_nasa_power_psychrometrics(force: bool = False) -> pd.DataFrame:
+    """Fetch official NASA POWER (MERRA-2/GEOS-IT) daily observed T2M, T2M_MAX, T2M_MIN, RH2M, T2MDEW, WS10M,
+    and ALLSKY_SFC_SW_DWN (2015 - Dec 2026) across Spain (19), Germany (16), France (13) daily hubs + 20 global sentinels."""
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "nasa_power_daily_psychrometrics.parquet"
+    if path.exists() and not force:
+        return pd.read_parquet(path)
+
+    targets: List[Tuple[str, float, float]] = []
+    for uid, m in SPAIN_CCAA_META.items():
+        targets.append((uid, m["lat"], m["lon"]))
+    for uid, m in GERMANY_BUNDESLAND_META.items():
+        targets.append((uid, m["lat"], m["lon"]))
+    for uid, m in FRANCE_INSEE_REG_META.items():
+        targets.append((uid, m["lat"], m["lon"]))
+    seen = {t[0] for t in targets}
+    for m in GLOBAL_SENTINEL_METROS:
+        if m["unit_id"] not in seen:
+            targets.append((m["unit_id"], m["lat"], m["lon"]))
+            seen.add(m["unit_id"])
+
+    def _one_nasa(item: Tuple[str, float, float]) -> Optional[pd.DataFrame]:
+        uid, lat, lon = item
+        for attempt in range(2):
+            try:
+                r = requests.get(
+                    NASA_POWER_URL,
+                    params={
+                        "parameters": "T2M,T2M_MAX,T2M_MIN,RH2M,T2MDEW,WS10M,ALLSKY_SFC_SW_DWN",
+                        "community": "SB", "longitude": round(lon, 3), "latitude": round(lat, 3),
+                        "start": "20150101", "end": "20261220", "format": "JSON",
+                    },
+                    timeout=35,
+                )
+                if r.status_code != 200:
+                    time.sleep(2)
+                    continue
+                prm = (r.json().get("properties") or {}).get("parameter") or {}
+                t2m = prm.get("T2M") or {}
+                if not t2m:
+                    return None
+                dates_raw = sorted(t2m.keys())
+                df_u = pd.DataFrame({
+                    "unit_id": uid,
+                    "date": [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in dates_raw],
+                    "tavg": [float(t2m.get(d, -999.0)) for d in dates_raw],
+                    "tmax": [float((prm.get("T2M_MAX") or {}).get(d, -999.0)) for d in dates_raw],
+                    "tmin": [float((prm.get("T2M_MIN") or {}).get(d, -999.0)) for d in dates_raw],
+                    "rh2m": [float((prm.get("RH2M") or {}).get(d, -999.0)) for d in dates_raw],
+                    "t2mdew": [float((prm.get("T2MDEW") or {}).get(d, -999.0)) for d in dates_raw],
+                    "wspd": [float((prm.get("WS10M") or {}).get(d, -999.0)) * 3.6 for d in dates_raw],
+                    "solar_mj": [float((prm.get("ALLSKY_SFC_SW_DWN") or {}).get(d, -999.0)) for d in dates_raw],
+                })
+                for c in ("tavg", "tmax", "tmin", "rh2m", "t2mdew", "wspd", "solar_mj"):
+                    df_u.loc[df_u[c] < -900.0, c] = np.nan
+                return df_u.dropna(subset=["tavg", "tmax", "tmin"])
+            except Exception:
+                time.sleep(2)
+        return None
+
+    frames: List[pd.DataFrame] = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(_one_nasa, targets):
+            if res is not None and not res.empty:
+                frames.append(res)
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True).sort_values(["unit_id", "date"]).reset_index(drop=True)
+    out.to_parquet(path, index=False)
+    return out
+
+
 def fetch_worldbank_demography(force: bool = False) -> Dict[str, Dict[str, float]]:
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "worldbank_demography.json"
@@ -883,7 +1182,13 @@ def load_station_daily_weather(
         df["prcp"] = df["prcp"].fillna(0.0).clip(lower=0.0)
         df["wspd"] = df["wspd"].fillna(10.0).clip(lower=0.0)
         df = df.dropna(subset=["tavg"]).sort_values("date").drop_duplicates("date")
-        if recent_stitch and recent_stitch.get("time"):
+        if recent_stitch is None and _OPENMETEO_STITCH_CACHE and sid in _OPENMETEO_STITCH_CACHE:
+            rec_df = _OPENMETEO_STITCH_CACHE[sid]
+            max_m = str(df["date"].max())
+            rec_sub = rec_df[(rec_df["date"] > max_m) & rec_df["tavg"].notna()][["date", "tavg", "tmin", "tmax", "prcp", "wspd"]].copy()
+            if not rec_sub.empty:
+                df = pd.concat([df, rec_sub], ignore_index=True).sort_values("date").drop_duplicates("date")
+        elif recent_stitch and recent_stitch.get("time"):
             max_m = str(df["date"].max())
             rec_df = pd.DataFrame({
                 "date": recent_stitch["time"],
@@ -914,8 +1219,17 @@ def fetch_global_nwp_hindcasts(force: bool = False) -> pd.DataFrame:
 
     leads = [1, 3, 5, 7]
     hourly_vars = ",".join(f"temperature_2m_previous_day{k}" for k in leads)
-    boreal_metros = [m for m in GLOBAL_SENTINEL_METROS if m["hemisphere"] == "Boreal"]
-    austral_metros = [m for m in GLOBAL_SENTINEL_METROS if m["hemisphere"] != "Boreal"]
+    extra_daily_hubs = [
+        {"unit_id": "ES-CT", "iso3": "ESP", "city": "Barcelona", "continent": "Europe", "hemisphere": "Boreal", "lat": 41.39, "lon": 2.17},
+        {"unit_id": "ES-AN", "iso3": "ESP", "city": "Seville", "continent": "Europe", "hemisphere": "Boreal", "lat": 37.39, "lon": -5.98},
+        {"unit_id": "DE-BY", "iso3": "DEU", "city": "Munich", "continent": "Europe", "hemisphere": "Boreal", "lat": 48.14, "lon": 11.58},
+        {"unit_id": "DE-NW", "iso3": "DEU", "city": "Cologne", "continent": "Europe", "hemisphere": "Boreal", "lat": 50.94, "lon": 6.96},
+        {"unit_id": "FR-84", "iso3": "FRA", "city": "Lyon", "continent": "Europe", "hemisphere": "Boreal", "lat": 45.76, "lon": 4.84},
+        {"unit_id": "FR-75", "iso3": "FRA", "city": "Bordeaux", "continent": "Europe", "hemisphere": "Boreal", "lat": 44.84, "lon": -0.58},
+    ]
+    all_targets = list(GLOBAL_SENTINEL_METROS) + extra_daily_hubs
+    boreal_metros = [m for m in all_targets if m["hemisphere"] == "Boreal"]
+    austral_metros = [m for m in all_targets if m["hemisphere"] != "Boreal"]
 
     jobs: List[Tuple[List[Dict[str, Any]], str, str]] = []
     for win_s, win_e in [("2024-04-15", "2024-09-30"), ("2025-04-15", "2025-09-30"), ("2026-04-15", "2026-09-30")]:
@@ -934,19 +1248,21 @@ def fetch_global_nwp_hindcasts(force: bool = False) -> pd.DataFrame:
             f"&start_date={start_d}&end_date={end_d}&timezone=UTC"
         )
         payload = None
-        for attempt in range(2):
+        for attempt in range(3):
             try:
-                r = requests.get(url, timeout=30)
+                r = requests.get(url, timeout=35)
                 if r.status_code == 429:
-                    logger.warning("Open-Meteo Previous Runs 429 rate limit active; falling back to 51-member ECMWF IFS ensemble propagation.")
-                    return pd.DataFrame(columns=["unit_id", "iso3", "city", "continent", "hemisphere", "date", "lead_days", "tmin_c", "tmax_c", "tmean_c"])
+                    if attempt < 2:
+                        logger.warning("Open-Meteo Previous Runs minutely 429; waiting 62s...")
+                        time.sleep(62)
+                        continue
+                    logger.warning("Open-Meteo Previous Runs 429 persisted; saving %d hindcast rows fetched.", len(rows))
+                    break
                 r.raise_for_status()
                 payload = r.json()
                 break
             except requests.exceptions.RequestException:
-                if attempt == 1:
-                    return pd.DataFrame(columns=["unit_id", "iso3", "city", "continent", "hemisphere", "date", "lead_days", "tmin_c", "tmax_c", "tmean_c"])
-                time.sleep(3)
+                time.sleep(4)
         if payload is None:
             continue
         items = payload if isinstance(payload, list) else [payload]
@@ -966,7 +1282,7 @@ def fetch_global_nwp_hindcasts(force: bool = False) -> pd.DataFrame:
                     if len(tv) < 12:
                         continue
                     rows.append((m["unit_id"], m["iso3"], m["city"], m["continent"], m["hemisphere"], d_str, int(k), round(float(tv.min()), 2), round(float(tv.max()), 2), round(float(tv.mean()), 2)))
-        time.sleep(0.5)
+        time.sleep(2.5)
 
     out_df = pd.DataFrame(rows, columns=["unit_id", "iso3", "city", "continent", "hemisphere", "date", "lead_days", "tmin_c", "tmax_c", "tmean_c"])
     if not out_df.empty:

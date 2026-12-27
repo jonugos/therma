@@ -18,6 +18,8 @@ from therma.data.global_sources import (
     fetch_eurostat_age_weekly,
     fetch_eurostat_nuts2,
     fetch_france_insee_daily,
+    fetch_germany_destatis_daily,
+    fetch_nasa_power_psychrometrics,
     fetch_openmeteo_ecmwf_ensemble_batch,
     fetch_spain_momo_daily,
     fetch_us_cdc_state_weekly,
@@ -35,10 +37,12 @@ def run_daily_pipeline(skip_sync: bool = False) -> None:
     if not skip_sync:
         logging.info("[1/3] Syncing daily & weekly official public mortality and operational ECMWF IFS NWP feeds...")
         fetch_spain_momo_daily(force=True)
+        fetch_germany_destatis_daily(force=True)
         fetch_france_insee_daily(force=True)
         fetch_us_cdc_state_weekly(force=True)
         fetch_eurostat_nuts2(force=True)
         fetch_eurostat_age_weekly(force=True)
+        fetch_nasa_power_psychrometrics(force=True)
         fetch_openmeteo_ecmwf_ensemble_batch(force=True)
         conn = get_connection()
         try:

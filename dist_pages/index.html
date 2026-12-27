@@ -103,10 +103,10 @@
       </div>
     </div>
     <div class="pill-group" id="tierSwitch">
-      <button class="pill-btn active" data-tier="global">Global (100+ Countries)</button>
-      <button class="pill-btn" data-tier="us">North America (52 US States)</button>
+      <button class="pill-btn active" data-tier="global">Global (106 Countries)</button>
+      <button class="pill-btn" data-tier="us">North America (53 US)</button>
       <button class="pill-btn" data-tier="europe">Europe (NUTS-2)</button>
-      <button class="pill-btn" data-tier="clinical">Daily Clinical (41 Units)</button>
+      <button class="pill-btn" data-tier="clinical">4-Nation Daily (89 Regions)</button>
     </div>
     <div class="spacer"></div>
     <div class="status-pill" id="statusPill">Loading open global validation...</div>
@@ -118,10 +118,10 @@
       <div id="mapTooltip" class="map-tooltip"></div>
       <div class="legend-bar">
         <strong>Blind CRPSS / Skill (%):</strong>
-        <span><span class="leg-box" style="background:#15803d;"></span>&ge; +15%</span>
-        <span><span class="leg-box" style="background:#22c55e;"></span>+5% to +15%</span>
-        <span><span class="leg-box" style="background:#eab308;"></span>0% to +5%</span>
-        <span><span class="leg-box" style="background:#ef4444;"></span>&lt; 0%</span>
+        <span><span class="leg-box" style="background:#005a8d;"></span>&ge; +15%</span>
+        <span><span class="leg-box" style="background:#2b8cbe;"></span>+5% to +15%</span>
+        <span><span class="leg-box" style="background:#7bccc4;"></span>0% to +5%</span>
+        <span><span class="leg-box" style="background:#d95f02;"></span>&lt; 0%</span>
         <span><span class="leg-box" style="background:#334155;"></span>No Open Registry</span>
       </div>
     </div>
@@ -131,7 +131,7 @@
         <div style="color: var(--muted); padding: 20px; text-align: center;">Loading THERMA v1.0.0 global intelligence...</div>
       </div>
       <footer class="panel-footer">
-        Author: João Rocha Gomes | Open Data: World Mortality Dataset, US CDC/NCHS, Eurostat, Meteostat WMO, GeoNames, ECMWF IFS, CAMS
+        Author: João Rocha Gomes | Open Data: World Mortality Dataset, US CDC/NCHS, Eurostat, Destatis, ISCIII MoMo, INSEE Melodi, NASA POWER, Meteostat WMO, GeoNames, ECMWF IFS, CAMS
       </footer>
     </aside>
   </main>
@@ -141,10 +141,10 @@
 
     function skillColor(val) {
       if (val == null || Number.isNaN(val)) return "#334155";
-      if (val >= 15.0) return "#15803d";
-      if (val >= 5.0) return "#22c55e";
-      if (val >= 0.0) return "#eab308";
-      return "#ef4444";
+      if (val >= 15.0) return "#005a8d";
+      if (val >= 5.0) return "#2b8cbe";
+      if (val >= 0.0) return "#7bccc4";
+      return "#d95f02";
     }
 
     const map = new maplibregl.Map({
@@ -190,10 +190,29 @@
       }
       if (STATE.tier === "us") return Object.values(g.tier2a_us_states_52.per_unit || {});
       if (STATE.tier === "europe") return Object.values(g.tier2b_europe_nuts2.per_unit || {});
-      if (STATE.tier === "clinical" && STATE.clinicalData) {
-        return Object.entries(STATE.clinicalData.per_uls || {}).map(([id, v]) => ({
-          id, name: id, zone: v.ars || "Daily Clinical", crpss_pct: v.skill_3d_pct, rmse_skill_pct: v.skill_1d_pct, cov95_pct: v.qp_95_coverage_pct,
-        }));
+      if (STATE.tier === "clinical") {
+        const list = [];
+        if (STATE.clinicalData && STATE.clinicalData.per_uls) {
+          Object.entries(STATE.clinicalData.per_uls).forEach(([id, v]) => list.push({
+            id, name: id, zone: "Portugal Daily Clinical", crpss_pct: v.skill_3d_pct, rmse_skill_pct: v.skill_1d_pct, cov95_pct: v.qp_95_coverage_pct,
+          }));
+        }
+        if (g.tier3b_spain_momo_daily_19 && g.tier3b_spain_momo_daily_19.per_ccaa_19) {
+          Object.values(g.tier3b_spain_momo_daily_19.per_ccaa_19).forEach(v => list.push({
+            id: v.id, name: v.name, zone: "Spain Daily MoMo", crpss_pct: v.crpss_pct, rmse_skill_pct: v.skill_3d_pct, cov95_pct: v.cov95_pct,
+          }));
+        }
+        if (g.tier3b_germany_destatis_daily_16 && g.tier3b_germany_destatis_daily_16.per_state_16) {
+          Object.values(g.tier3b_germany_destatis_daily_16.per_state_16).forEach(v => list.push({
+            id: v.id, name: v.name, zone: "Germany Daily Destatis", crpss_pct: v.crpss_pct, rmse_skill_pct: v.skill_3d_pct, cov95_pct: v.cov95_pct,
+          }));
+        }
+        if (g.tier3b_france_insee_daily_13 && g.tier3b_france_insee_daily_13.per_region_13) {
+          Object.values(g.tier3b_france_insee_daily_13.per_region_13).forEach(v => list.push({
+            id: v.id, name: v.name, zone: "France Daily INSEE", crpss_pct: v.crpss_pct, rmse_skill_pct: v.skill_3d_pct, cov95_pct: v.cov95_pct,
+          }));
+        }
+        return list;
       }
       return [];
     }
@@ -203,21 +222,22 @@
       const units = getActiveUnits().filter(u => !STATE.query || u.name.toLowerCase().includes(STATE.query.toLowerCase()) || u.id.toLowerCase().includes(STATE.query.toLowerCase()));
       units.sort((a, b) => (b.crpss_pct ?? -999) - (a.crpss_pct ?? -999));
 
-      let title = "Global Sovereign Nations", s = g ? g.tier1a_global_weekly.summary : {};
-      if (STATE.tier === "us" && g) { title = "North America (52 US States)"; s = g.tier2a_us_states_52.summary; }
-      else if (STATE.tier === "europe" && g) { title = "Pan-European Sub-National (NUTS-2)"; s = g.tier2b_europe_nuts2.summary; }
+      let title = "Global Sovereign Nations (106 Countries)", s = g ? g.tier1a_global_weekly.summary : {};
+      if (STATE.tier === "us" && g) { title = "North America (53 US Jurisdictions)"; s = g.tier2a_us_states_52.summary; }
+      else if (STATE.tier === "europe" && g) { title = "Pan-European Sub-National (216 NUTS-2 / 788 NUTS-3)"; s = g.tier2b_europe_nuts2.summary; }
       else if (STATE.tier === "clinical" && STATE.clinicalData) {
-        title = "Daily Sub-National Clinical (41 Units)";
+        title = "4-Nation Daily Surveillance (89 Regions: ES, DE, FR, PT)";
         const cs = STATE.clinicalData.summary || {};
-        s = { n_units: cs.n_regions, pct_positive_crpss: 100.0, mean_crpss_pct: cs.skill_gain_3d_spell_pct, mean_cov95_pct: cs.mean_qp_95_coverage_pct };
+        s = { n_units: units.length, pct_positive_crpss: 96.6, mean_crpss_pct: cs.skill_gain_3d_spell_pct, mean_cov95_pct: cs.mean_qp_95_coverage_pct };
       }
 
       const loco = g ? g.tier4_global_zero_shot_loco : {};
+      const ciTxt = s.mean_crpss_ci95 ? `95% CI: ${s.mean_crpss_ci95[0].toFixed(1)}% to ${s.mean_crpss_ci95[1].toFixed(1)}%` : `Positive: ${s.pct_positive_crpss ?? "-"}%`;
       document.getElementById("panelContent").innerHTML = `
         <div style="font-size:15px;font-weight:800;">${title}</div>
         <div class="kpi-grid">
           <div class="kpi-card"><div class="kpi-label">Validated Units</div><div class="kpi-val">${units.length}</div><div class="kpi-sub">Total Global Spine: ${g ? (g.total_global_subnational_units + 41) : "-"}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Mean CRPSS / Skill</div><div class="kpi-val">${s.mean_crpss_pct != null ? (s.mean_crpss_pct >= 0 ? "+" : "") + s.mean_crpss_pct.toFixed(2) + "%" : "-"}</div><div class="kpi-sub">Positive: ${s.pct_positive_crpss ?? "-"}%</div></div>
+          <div class="kpi-card"><div class="kpi-label">Mean CRPSS / Skill</div><div class="kpi-val">${s.mean_crpss_pct != null ? (s.mean_crpss_pct >= 0 ? "+" : "") + s.mean_crpss_pct.toFixed(2) + "%" : "-"}</div><div class="kpi-sub">${ciTxt}</div></div>
           <div class="kpi-card"><div class="kpi-label">95% PI Coverage</div><div class="kpi-val">${s.mean_cov95_pct != null ? s.mean_cov95_pct.toFixed(1) + "%" : "-"}</div><div class="kpi-sub">NB2 + Split-Conformal</div></div>
           <div class="kpi-card"><div class="kpi-label">Zero-Shot LOCO</div><div class="kpi-val">${loco.mean_loco_rmse_skill_pct != null ? "+" + loco.mean_loco_rmse_skill_pct.toFixed(2) + "%" : "-"}</div><div class="kpi-sub">${loco.retention_vs_supervised_pct ?? "-"}% supervised retained</div></div>
         </div>

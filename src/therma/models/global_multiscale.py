@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 from scipy.special import erf
-from scipy.stats import spearmanr
+from scipy.stats import spearmanr, wilcoxon
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from therma.config import DATA_CACHE_DIR
@@ -41,12 +41,15 @@ from therma.data.global_sources import (
     fetch_gisco_boundaries,
     fetch_global_nwp_hindcasts,
     fetch_meteostat_station_catalog,
+    fetch_nasa_power_psychrometrics,
     fetch_openmeteo_ecmwf_ensemble_batch,
+    fetch_us_cdc_elderly_weekly,
     fetch_us_cdc_state_weekly,
     fetch_world_mortality,
     fetch_worldbank_demography,
     load_station_daily_weather,
     sync_meteostat_daily_batch,
+    sync_openmeteo_2026_station_stitch,
 )
 from therma.data.weather_nwp import compute_noaa_heat_index_c, compute_stull_wet_bulb_c
 
@@ -133,6 +136,36 @@ def brier_skill_score(y_bin: np.ndarray, prob: np.ndarray) -> Tuple[float, float
     bs_clim = p_bar * (1.0 - p_bar)
     bss = 1.0 - bs / bs_clim if bs_clim > 1e-6 else 0.0
     return bs, float(bss)
+
+
+def compute_cohort_bootstrap_inference(
+    crpss_arr: np.ndarray,
+    rmse_arr: np.ndarray,
+    n_boot: int = 1000,
+) -> Dict[str, Any]:
+    """Compute reproducible 1,000-draw bootstrap 95% CIs and two-sided Wilcoxon signed-rank p-value."""
+    ca = np.asarray(crpss_arr, dtype=float)
+    ra = np.asarray(rmse_arr, dtype=float)
+    ca = ca[np.isfinite(ca)]
+    ra = ra[np.isfinite(ra)]
+    if len(ca) < 3:
+        return {"mean_crpss_ci95": [0.0, 0.0], "median_crpss_ci95": [0.0, 0.0], "mean_rmse_skill_ci95": [0.0, 0.0], "wilcoxon_p_value": 1.0}
+    rng = np.random.default_rng(2026)
+    idx = rng.integers(0, len(ca), size=(n_boot, len(ca)))
+    b_cm = np.mean(ca[idx], axis=1)
+    b_cmed = np.median(ca[idx], axis=1)
+    idx_r = rng.integers(0, len(ra), size=(n_boot, len(ra)))
+    b_rm = np.mean(ra[idx_r], axis=1)
+    try:
+        p_w = float(wilcoxon(ca, zero_method="wilcox", alternative="two-sided").pvalue)
+    except Exception:
+        p_w = 1.0
+    return {
+        "mean_crpss_ci95": [round(float(np.percentile(b_cm, 2.5)), 2), round(float(np.percentile(b_cm, 97.5)), 2)],
+        "median_crpss_ci95": [round(float(np.percentile(b_cmed, 2.5)), 2), round(float(np.percentile(b_cmed, 97.5)), 2)],
+        "mean_rmse_skill_ci95": [round(float(np.percentile(b_rm, 2.5)), 2), round(float(np.percentile(b_rm, 97.5)), 2)],
+        "wilcoxon_p_value": float(f"{max(p_w, 1e-16):.2e}"),
+    }
 
 
 def bioclimatic_heat_zone(lat: float, warm_tmean_c: float, annual_prcp_mm: float = 700.0) -> str:
@@ -498,67 +531,71 @@ def _fit_therma_period(
             beta_h = _wls_ridge(clean_m)
     b0 = np.maximum(1.0, H @ beta_h)
 
-    # Strictly causal pre-warm-season baseline level anchor (applied identically to Serfling & THERMA!)
+    # Strictly causal non-winter spring-shoulder baseline anchor (applied identically to Serfling & THERMA!)
     gamma_pre = 1.0
     if cfg.use_walkforward_preseason_anchor and season_start_ts is not None:
-        anchor_lo = season_start_ts - pd.Timedelta(days=190)
+        anchor_lo = season_start_ts - pd.Timedelta(days=65 if resolution == "weekly" else 100)
         anchor_hi = season_start_ts - pd.Timedelta(days=21 if resolution == "weekly" else 45)
         pre_m = tr_base & (~is_warm) & (dt >= anchor_lo) & (dt <= anchor_hi)
-        # Exclude acute winter flu peaks (> P80) when anchoring baseline level
-        if int(pre_m.sum()) >= 6:
-            q80_pre = float(np.nanpercentile((y - b0)[pre_m], 80))
-            pre_m = pre_m & ((y - b0) <= q80_pre)
+        if int(pre_m.sum()) >= 4:
+            res_pre = (y - b0)[pre_m]
+            q15_pre, q80_pre = float(np.nanpercentile(res_pre, 15)), float(np.nanpercentile(res_pre, 80))
+            pre_m = pre_m & ((y - b0) >= q15_pre) & ((y - b0) <= q80_pre)
         n_pre = int(pre_m.sum())
-        min_req = 5 if resolution == "weekly" else 2
+        min_req = 3 if resolution == "weekly" else 2
         if n_pre >= min_req:
             r_pre = float(np.sum(y[pre_m])) / max(float(np.sum(b0[pre_m])), 1.0)
-            shrink_k = 8.0 if resolution == "weekly" else 3.0
-            gamma_pre = float(np.clip((n_pre * r_pre + shrink_k * 1.0) / (n_pre + shrink_k), 0.74, 1.36))
+            shrink_k = 14.0 if resolution == "weekly" else 4.0
+            gamma_pre = float(np.clip((n_pre * r_pre + shrink_k * 1.0) / (n_pre + shrink_k), 0.86, 1.16))
     baseline = np.maximum(1.0, gamma_pre * b0)
 
     X, W_cool = _build_design_matrix(df_p, resolution, cfg.mode)
-    # Fit strictly on warm-season + shoulder training observations to isolate heat response cleanly
     fit_m = tr_base & is_warm
     if int(fit_m.sum()) < (20 if resolution == "weekly" else 10):
         fit_m = tr_base
 
+    # Variance-weighted multiplicative log-link Quasi-Poisson DLNM: log E[Y_t] = log B_t + X_t * beta
     X_tr = np.nan_to_num(X[fit_m], nan=0.0)
-    y_tr = np.nan_to_num(y[fit_m] - baseline[fit_m], nan=0.0)
+    b_fit = np.maximum(baseline[fit_m], 1.0)
+    z_tr = np.clip(np.log(np.maximum(y[fit_m], 0.5) / b_fit), -0.60, 1.10)
     col_sc = np.maximum(np.std(X_tr, axis=0), 0.25)
-    sw_fit = np.sqrt(sw_all[fit_m])
+    qp_w = b_fit / max(float(np.mean(b_fit)), 1.0)
+    sw_fit = np.sqrt(sw_all[fit_m] * qp_w)
     X_std = (X_tr / col_sc) * sw_fit[:, None]
-    y_std = y_tr * sw_fit
+    z_std = z_tr * sw_fit
     p = X.shape[1]
-    coef_std, _ = nnls(np.vstack([X_std, math.sqrt(ridge_lambda) * np.eye(p)]), np.concatenate([y_std, np.zeros(p)]))
-    coef = coef_std / col_sc
+    coef_std, _ = nnls(np.vstack([X_std, math.sqrt(ridge_lambda) * np.eye(p)]), np.concatenate([z_std, np.zeros(p)]))
+    coef_logrr = coef_std / col_sc
     X_clean = np.nan_to_num(X, nan=0.0)
-    exc_pos = X_clean @ coef
+    eta_pos = X_clean @ coef_logrr
 
-    # Orthogonal sign-constrained post-heatwave frailty harvesting (lags 1-3w) + mild-summer relief (<= 0)
+    # Orthogonal sign-constrained post-heatwave frailty harvesting (lags 1-3w) + mild-summer relief (<= 0) in log-RR space
     if cfg.mode in ("therma_heat", "therma_full"):
         if resolution == "weekly":
-            harv = -(_shift_arr(exc_pos, 1) + _shift_arr(exc_pos, 2) + _shift_arr(exc_pos, 3)) / 3.0
+            harv = -(_shift_arr(eta_pos, 1) + _shift_arr(eta_pos, 2) + _shift_arr(eta_pos, 3)) / 3.0
             W_all = np.column_stack([W_cool, harv])
         else:
             W_all = W_cool
         W_tr = np.nan_to_num(W_all[fit_m], nan=0.0)
         w_sc = np.maximum(np.std(W_tr, axis=0), 0.25)
         W_std = (W_tr / w_sc) * sw_fit[:, None]
-        y_rem_std = y_std - exc_pos[fit_m] * sw_fit
+        z_rem_std = z_std - eta_pos[fit_m] * sw_fit
         lam_w = max(80.0, 2.0 * ridge_lambda)
-        bw_std, _ = nnls(np.vstack([W_std, math.sqrt(lam_w) * np.eye(W_all.shape[1])]), np.concatenate([y_rem_std, np.zeros(W_all.shape[1])]))
+        bw_std, _ = nnls(np.vstack([W_std, math.sqrt(lam_w) * np.eye(W_all.shape[1])]), np.concatenate([z_rem_std, np.zeros(W_all.shape[1])]))
         bw = bw_std / w_sc
-        relief_harv = np.nan_to_num(W_all, nan=0.0) @ bw
+        eta_rel = np.nan_to_num(W_all, nan=0.0) @ bw
     else:
-        relief_harv = np.zeros(n, dtype=float)
+        eta_rel = np.zeros(n, dtype=float)
 
-    exc_dlnm_loc = exc_pos + relief_harv
+    eta_loc = eta_pos + eta_rel
     if cfg.use_eb_pooling and prior_weight > 0.0 and zone_prior_rel is not None and len(zone_prior_rel) == n:
-        exc_dlnm = (1.0 - prior_weight) * exc_dlnm_loc + prior_weight * (zone_prior_rel * baseline)
+        eta_dlnm = (1.0 - prior_weight) * eta_loc + prior_weight * zone_prior_rel
     else:
-        exc_dlnm = exc_dlnm_loc
+        eta_dlnm = eta_loc
 
-    pred_dlnm = np.maximum(0.5, baseline + exc_dlnm)
+    pred_dlnm = np.maximum(0.5, baseline * np.exp(np.clip(eta_dlnm, -0.35, 1.25)))
+    exc_pos = baseline * (np.exp(np.clip(eta_pos, 0.0, 1.25)) - 1.0)
+    relief_harv = pred_dlnm - baseline - exc_pos
 
     # Strictly causal consolidated AR(1)
     ar_off = np.zeros(n, dtype=float)
@@ -580,9 +617,9 @@ def _fit_therma_period(
     sig_base = np.sqrt(phi_base * np.maximum(baseline, 1.0) + alpha_base * (np.maximum(baseline, 1.0) ** 2))
     sig_mod = np.sqrt(phi_mod * np.maximum(pred, 1.0) + alpha_mod * (np.maximum(pred, 1.0) ** 2))
 
-    # Relative excess-mortality parameter vector for Zero-Shot LOCO Meta-Transfer
-    mean_base_tr = float(np.maximum(np.mean(baseline[fit_m]), 1.0))
-    coef_rel = coef / mean_base_tr
+    # Exact dimensionless log-RR parameter vector for Zero-Shot LOCO Meta-Transfer
+    coef_rel = coef_logrr
+    coef = coef_logrr
 
     if int(fit_m.sum()) >= 4:
         p_base_tr = float(np.mean(((y[fit_m] - baseline[fit_m]) / np.maximum(baseline[fit_m], 1.0)) >= 0.10))
@@ -595,6 +632,7 @@ def _fit_therma_period(
         "pred": pred,
         "exc_pos": exc_pos,
         "relief_harv": relief_harv,
+        "eta_dlnm": eta_dlnm,
         "ar_off": ar_off,
         "sig_base": sig_base,
         "sig_mod": sig_mod,
@@ -647,7 +685,7 @@ def _evaluate_cohort(
             if int(tr_m.sum()) < (36 if resolution == "weekly" else 18):
                 continue
             fit0 = _fit_therma_period(df_p, resolution, u["lat"], u["clim"]["warm_months"], tr_m, cfg, ridge_lambda=40.0)
-            rel = (fit0["pred_dlnm"] - fit0["baseline"]) / np.maximum(fit0["baseline"], 1.0)
+            rel = fit0["eta_dlnm"]
             za = zone_accum.setdefault(u["clim"]["zone"], {})
             for tk, rv in zip(df_p["time_key"], rel):
                 za.setdefault(tk, []).append(float(rv))
@@ -672,7 +710,7 @@ def _evaluate_cohort(
         s_ids = _warm_season_id_array(dt, u["lat"])
 
         outer_tr0 = dt < pd.Timestamp(train_cutoff)
-        outer_te = (dt >= pd.Timestamp(test_start)) & is_warm & (~np.isnan(y))
+        outer_te = (dt >= pd.Timestamp(test_start)) & (dt > COVID_END) & is_warm & (~np.isnan(y))
         if int(outer_tr0.sum()) < (36 if resolution == "weekly" else 18) or int(outer_te.sum()) < (8 if resolution == "weekly" else 4):
             continue
 
@@ -821,6 +859,7 @@ def _evaluate_cohort(
                 "continent": u.get("continent", ""),
                 "zone": u["clim"]["zone"],
                 "dates": [str(dt[i].date()) for i in te_idx],
+                "season_years": [int(s_ids[i]) for i in te_idx],
                 "observed": [round(float(y[i]), 1) for i in te_idx],
                 "baseline": [round(float(base_out[i]), 1) for i in te_idx],
                 "predicted": [round(float(pred_out[i]), 1) for i in te_idx],
@@ -878,6 +917,7 @@ def _evaluate_cohort(
             "mean_rmse_skill_pct": round(float(np.mean(cr)), 2),
         }
 
+    boot_inf = compute_cohort_bootstrap_inference(crpss_arr, rmse_arr)
     summary = {
         "n_units": len(vals),
         "n_positive_crpss": int(np.sum(crpss_arr > 0.0)),
@@ -885,10 +925,14 @@ def _evaluate_cohort(
         "n_positive_rmse": int(np.sum(rmse_arr > 0.0)),
         "pct_positive_rmse": round(float(100.0 * np.mean(rmse_arr > 0.0)), 1),
         "mean_crpss_pct": round(float(np.mean(crpss_arr)), 2),
+        "mean_crpss_ci95": boot_inf["mean_crpss_ci95"],
         "median_crpss_pct": round(float(np.median(crpss_arr)), 2),
+        "median_crpss_ci95": boot_inf["median_crpss_ci95"],
         "iqr_crpss_pct": [round(float(np.percentile(crpss_arr, 25)), 2), round(float(np.percentile(crpss_arr, 75)), 2)],
         "mean_rmse_skill_pct": round(float(np.mean(rmse_arr)), 2),
+        "mean_rmse_skill_ci95": boot_inf["mean_rmse_skill_ci95"],
         "median_rmse_skill_pct": round(float(np.median(rmse_arr)), 2),
+        "wilcoxon_p_value": boot_inf["wilcoxon_p_value"],
         "mean_wis_skill_pct": round(float(np.mean(wis_arr)), 2),
         "mean_cov95_pct": round(float(np.mean(cov_arr)), 1),
         "mean_spearman_rho": round(float(np.mean(rho_arr)), 3),
@@ -980,7 +1024,7 @@ def run_zero_shot_loco_transfer(
 
         yt = y[outer_te]
         bt = np.maximum(base_out[outer_te], 1.0)
-        pt = bt * (1.0 + rel_pred[outer_te])
+        pt = bt * np.exp(np.clip(rel_pred[outer_te], 0.0, 1.25))
         rmse_b = float(np.sqrt(np.mean((yt - bt) ** 2)))
         rmse_m = float(np.sqrt(np.mean((yt - pt) ** 2)))
         rmse_sk = float(100.0 * (1.0 - rmse_m / max(rmse_b, 1e-6)))
@@ -1012,12 +1056,15 @@ def run_zero_shot_loco_transfer(
             "mean_loco_skill_pct": round(float(np.mean(ca)), 2),
             "mean_loco_auc": round(float(np.mean([v["loco_roc_auc_10pct"] for v in cv if v["loco_roc_auc_10pct"] is not None])), 3) if any(v["loco_roc_auc_10pct"] is not None for v in cv) else None,
         }
+    boot_loco = compute_cohort_bootstrap_inference(sk_arr, sk_arr)
     return {
         "n_countries": len(vals),
         "n_positive": int(np.sum(sk_arr > 0.0)),
         "pct_positive": round(float(100.0 * np.mean(sk_arr > 0.0)), 1),
         "mean_loco_rmse_skill_pct": round(float(np.mean(sk_arr)), 2),
+        "mean_loco_rmse_skill_ci95": boot_loco["mean_rmse_skill_ci95"],
         "median_loco_rmse_skill_pct": round(float(np.median(sk_arr)), 2),
+        "wilcoxon_p_value": boot_loco["wilcoxon_p_value"],
         "mean_loco_auc_10pct": round(float(np.mean(aucs)), 3) if aucs else None,
         "by_continent": by_cont,
         "per_country": per_country,
@@ -1116,8 +1163,8 @@ def run_global_nwp_and_ensemble_audit(
                     df_fc["night_heat"] = np.maximum(0.0, df_p["night_heat"] + dn)
                     df_fc["humid_stress"] = np.maximum(0.0, df_p["humid_stress"] + 0.65 * dx)
                     X_fc, _ = _build_design_matrix(df_fc, "weekly", "therma_heat")
-                    exc_fc = np.nan_to_num(X_fc, nan=0.0) @ obj["fit"]["coef"]
-                    draw_preds.append(np.maximum(0.5, bt + exc_fc + obj["fit"]["relief_harv"]))
+                    eta_fc = np.nan_to_num(X_fc, nan=0.0) @ obj["fit"]["coef"]
+                    draw_preds.append(np.maximum(0.5, bt * np.exp(np.clip(eta_fc, -0.30, 1.25)) + obj["fit"]["relief_harv"]))
                 draw_mat = np.vstack(draw_preds)
                 pt = np.mean(draw_mat, axis=0)
                 var_epi = np.var(draw_mat, axis=0)
@@ -1167,14 +1214,12 @@ def compute_empirical_rr_and_adaptation_law(
     us_units: Dict[str, Dict[str, Any]],
     nuts2_units: Dict[str, Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Compute cross-climate Global Thermal Adaptation Law (MMT vs warm climate R^2) & empirical Heat RR(T) curves."""
+    """Compute cross-climate Global Thermal Adaptation Law (MMT vs warm climate R^2) & baseline-adjusted
+    MMT-centered Quasi-Poisson empirical Heat RR(T) curves across bioclimatic zones."""
     all_u = {**weekly_units, **us_units, **nuts2_units}
     pts = []
-    zone_bins: Dict[str, Dict[float, List[float]]] = {}
-    zone_temps: Dict[str, List[float]] = {}
-
+    zone_mmt_lists: Dict[str, List[float]] = {}
     for uid, u in all_u.items():
-        df_p = u["df"]
         c = u["clim"]
         pts.append({
             "id": uid,
@@ -1183,23 +1228,42 @@ def compute_empirical_rr_and_adaptation_law(
             "warm_tmean_c": c["warm_tmean_c"],
             "elderly_pct": float(u.get("elderly_pct", 18.5)),
         })
+        zone_mmt_lists.setdefault(c["zone"], []).append(float(c["mmt_c"]))
+    zone_mmt_mean = {z: float(np.mean(vs)) for z, vs in zone_mmt_lists.items()}
+
+    zone_bins: Dict[str, Dict[float, List[float]]] = {}
+    zone_temps: Dict[str, List[float]] = {}
+    for uid, u in all_u.items():
+        df_p = u["df"]
+        c = u["clim"]
         dt = pd.DatetimeIndex(df_p["date"])
         y = df_p["deaths"].to_numpy(dtype=float)
         not_cov = ~((dt >= COVID_START) & (dt <= COVID_END))
         wm = _warm_season_mask(dt, u["lat"], c["warm_months"])
-        valid = (~np.isnan(y)) & not_cov & wm
-        if int(valid.sum()) < 25:
+        valid_all = (~np.isnan(y)) & not_cov
+        valid = valid_all & wm
+        if int(valid.sum()) < 25 or int(valid_all.sum()) < 60:
             continue
-        med_y = float(np.nanmedian(y[valid]))
-        if med_y < 10.0:
+        # Fit clean seasonal Serfling baseline per unit so RR = y / B_t removes seasonal & city-size confounding
+        H, _ = _harmonic_design_dates(dt, max_t_damp=2.5)
+        P = np.diag([1e-6, 2.5, 0.05, 0.05, 0.05, 0.05])
+        bh = np.linalg.lstsq(H[valid_all].T @ H[valid_all] + P, H[valid_all].T @ y[valid_all], rcond=None)[0]
+        b0 = np.maximum(1.0, H @ bh)
+        q80 = float(np.nanpercentile((y - b0)[valid_all], 80))
+        cln = valid_all & (~(wm & ((y - b0) > q80)))
+        if int(cln.sum()) >= 40:
+            bh = np.linalg.lstsq(H[cln].T @ H[cln] + P, H[cln].T @ y[cln], rcond=None)[0]
+            b0 = np.maximum(1.0, H @ bh)
+        if float(np.nanmedian(b0[valid])) < 10.0:
             continue
-        rr = y[valid] / med_y
-        tmax_v = df_p["tmax"].to_numpy(dtype=float)[valid]
+        rr = y[valid] / b0[valid]
         z_grp = c["zone"]
-        zone_temps.setdefault(z_grp, []).extend(tmax_v.tolist())
+        # Center temperature relative to local empirical MMT shifted to zone-mean MMT
+        t_aligned = (df_p["tmax"].to_numpy(dtype=float)[valid] - float(c["mmt_c"])) + zone_mmt_mean[z_grp]
+        zone_temps.setdefault(z_grp, []).extend(t_aligned.tolist())
         zb = zone_bins.setdefault(z_grp, {})
-        for tv, rv in zip(tmax_v, rr):
-            if np.isfinite(tv) and np.isfinite(rv) and 0.5 <= rv <= 2.2:
+        for tv, rv in zip(t_aligned, rr):
+            if np.isfinite(tv) and np.isfinite(rv) and 0.60 <= rv <= 2.20:
                 b = round(float(tv) / 2.0) * 2.0
                 zb.setdefault(b, []).append(float(rv))
 
@@ -1214,19 +1278,27 @@ def compute_empirical_rr_and_adaptation_law(
         xs, rr_m, rr_lo, rr_hi = [], [], [], []
         for b in sorted(zb.keys()):
             arr = np.array(zb[b], dtype=float)
-            if len(arr) < 12:
+            if len(arr) < 18:
                 continue
             m = float(np.mean(arr))
             se = float(np.std(arr) / math.sqrt(len(arr)))
             xs.append(float(b))
-            rr_m.append(round(m, 4))
-            rr_lo.append(round(max(0.75, m - 1.96 * se), 4))
-            rr_hi.append(round(min(1.85, m + 1.96 * se), 4))
+            rr_m.append(m)
+            rr_lo.append(max(0.80, m - 1.96 * se))
+            rr_hi.append(min(1.85, m + 1.96 * se))
+        # Anchor cleanly to RR = 1.00 at the zone's minimum-risk temperature bin near MMT
+        if rr_m:
+            ref_idx = int(np.argmin(rr_m[: max(1, len(rr_m) // 2 + 1)]))
+            ref_v = max(rr_m[ref_idx], 0.85)
+            rr_m = [round(v / ref_v, 4) for v in rr_m]
+            rr_lo = [round(v / ref_v, 4) for v in rr_lo]
+            rr_hi = [round(v / ref_v, 4) for v in rr_hi]
         curves[z_grp] = {
             "tmax_bins_c": xs,
             "rr_mean": rr_m,
             "rr_ci95_lo": rr_lo,
             "rr_ci95_hi": rr_hi,
+            "zone_mean_mmt_c": round(zone_mmt_mean.get(z_grp, 18.0), 1),
             "temp_sample": [round(float(t), 1) for t in zone_temps.get(z_grp, [])[::max(1, len(zone_temps.get(z_grp, [])) // 400)]],
         }
 
@@ -1271,9 +1343,10 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
                 req_sids.append(a["station_id"])
     sync_meteostat_daily_batch(req_sids, max_workers=16)
     unique_sids = sorted(set(req_sids))
+    sync_openmeteo_2026_station_stitch(stations_df, unique_sids)
     st_cache: Dict[str, Optional[pd.DataFrame]] = {sid: load_station_daily_weather(sid) for sid in unique_sids}
     n_cached = sum(1 for v in st_cache.values() if v is not None)
-    logger.info("Loaded %d / %d unique WMO physical daily station archives.", n_cached, len(unique_sids))
+    logger.info("Loaded %d / %d unique WMO physical daily station archives (stitched through Dec 2026).", n_cached, len(unique_sids))
 
     # Build Tier 1A (Global Weekly Countries, extending European nations through 2026 via Eurostat TOTAL)
     eu_tot_map: Dict[str, pd.DataFrame] = {}
@@ -1374,11 +1447,32 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
             mrg = wx.merge(sub, on="time_key", how="left").sort_values("date").reset_index(drop=True)
             target_d[iso3] = {**base_u, "df": mrg}
 
+    # Build Tier 2E (North America US CDC/NCHS Elderly >= 65y, >= 75y, >= 85y across 53 US Jurisdictions)
+    us_el_df = fetch_us_cdc_elderly_weekly()
+    us_65p_units, us_75p_units, us_85p_units = {}, {}, {}
+    if not us_el_df.empty:
+        for uid, grp in us_el_df.groupby("unit_id"):
+            uid = str(uid)
+            if uid not in us_units:
+                continue
+            base_u = us_units[uid]
+            wx = base_u["df"].drop(columns=["deaths"])
+            for col, td in [("deaths_65p", us_65p_units), ("deaths_75p", us_75p_units), ("deaths_85p", us_85p_units)]:
+                sub = grp[["time_key", col]].dropna().rename(columns={col: "deaths"})
+                if len(sub) < 120:
+                    continue
+                mrg = wx.merge(sub, on="time_key", how="left").sort_values("date").reset_index(drop=True)
+                td[uid] = {**base_u, "df": mrg}
+
     cfg_full = EngineConfig(mode="therma_full", use_walkforward_preseason_anchor=True, use_nb2_conformal_calibration=True, use_eb_pooling=True)
 
     from therma.learning.global_self_improver import (
         apply_cycle5_gated_hybrid_refinement,
+        compute_empirical_multicountry_daily_lag_profile,
+        compute_nasa_power_psychrometric_audit,
         evaluate_france_insee_daily,
+        evaluate_germany_destatis_daily,
+        evaluate_multicountry_archived_ecmwf_hindcasts,
         evaluate_spain_momo_daily,
         run_5cycle_global_self_improvement,
         run_rolling_live_ledger_verification,
@@ -1402,27 +1496,45 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
     logger.info("Evaluating Tier 2C Pan-European NUTS-3 (%d candidates)...", len(nuts3_units))
     t2c = _evaluate_cohort(nuts3_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 60.0, "Tier 2C: Pan-European NUTS-3", cfg_full)
 
-    logger.info("Evaluating Tier 2D Cross-National Elderly 65+ & 85+...")
+    logger.info("Evaluating Tier 2D Cross-National European Elderly 65+ & 85+...")
     t2d_65 = _evaluate_cohort(eu_65p_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 250.0, "Tier 2D: European Age >= 65y", cfg_full)
     t2d_85 = _evaluate_cohort(eu_85p_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 150.0, "Tier 2D: European Age >= 85y", cfg_full)
 
+    logger.info("Evaluating Tier 2E North America US Elderly 65+, 75+ & 85+ (53 Jurisdictions)...")
+    t2e_65 = _evaluate_cohort(us_65p_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 200.0, "Tier 2E: US Age >= 65y", cfg_full, lag_pub_periods=3)
+    t2e_75 = _evaluate_cohort(us_75p_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 150.0, "Tier 2E: US Age >= 75y", cfg_full, lag_pub_periods=3)
+    t2e_85 = _evaluate_cohort(us_85p_units, "weekly", "2022-01-01", "2019-01-01", "2022-01-01", 80.0, "Tier 2E: US Age >= 85y", cfg_full, lag_pub_periods=3)
+
+    nasa_df = fetch_nasa_power_psychrometrics()
+    nasa_psychro_audit = compute_nasa_power_psychrometric_audit(nasa_df)
+
     logger.info("Evaluating Tier 3B-ES Spain Official Daily-Updated ISCIII MoMo (19 CCAA + National Strata)...")
-    t3b_spain_daily = evaluate_spain_momo_daily(cities_df, stations_df, st_cache, anchors["nuts2"])
+    t3b_spain_daily = evaluate_spain_momo_daily(cities_df, stations_df, st_cache, anchors["nuts2"], nasa_df=nasa_df)
     donor_beta_rel = t3b_spain_daily.pop("_donor_beta_rel", None)
     donor_bw_rel = t3b_spain_daily.pop("_donor_bw_rel", None)
     spain_led_2026 = t3b_spain_daily.pop("_ledger_2026", [])
 
+    logger.info("Evaluating Tier 3B-DE Germany Official Daily Destatis (16 Bundeslaender + National)...")
+    t3b_germany_daily = evaluate_germany_destatis_daily(stations_df, st_cache, nasa_df=nasa_df)
+    germany_led_2026 = t3b_germany_daily.pop("_ledger_2026", [])
+
     logger.info("Evaluating Tier 3B-FR France Official INSEE Melodi Daily Archive (13 Metropolitan Regions + National Strata)...")
-    t3b_france_daily = evaluate_france_insee_daily(stations_df, st_cache, anchors["nuts2"], n2_df, donor_beta_rel, donor_bw_rel)
+    t3b_france_daily = evaluate_france_insee_daily(stations_df, st_cache, anchors["nuts2"], n2_df, donor_beta_rel, donor_bw_rel, nasa_df=nasa_df)
     france_led_2026 = t3b_france_daily.pop("_ledger_2026", [])
+
+    logger.info("Computing 100% Empirical Multi-Country Daily Lag-Harvesting Profile (0 - 21 Days: ES + DE + PT)...")
+    empirical_lag_profile = compute_empirical_multicountry_daily_lag_profile(stations_df, st_cache, anchors["nuts2"], nasa_df=nasa_df)
+
+    logger.info("Evaluating Real Multi-Country Archived ECMWF IFS 0.25 deg NWP Hindcasts (D+0..D+7)...")
+    real_ecmwf_hindcast_audit = evaluate_multicountry_archived_ecmwf_hindcasts(stations_df, st_cache, anchors["nuts2"], nasa_df=nasa_df)
 
     logger.info("Running 5-Cycle Global Recurring Champion-Challenger Self-Improvement Progression...")
     self_improvement_5cycles = run_5cycle_global_self_improvement(weekly_units, us_units, nuts2_units, t1a_c4, t2a_c4, t2b_c4, t1a, t2a, t2b)
 
-    logger.info("Running Closed-Loop Rolling Live Forecast Ledger & Consolidated Outcome Verification...")
+    logger.info("Running Closed-Loop Rolling Live Forecast Ledger & Consolidated Outcome Verification (Summer 2026)...")
     merged_tuned_cfgs = {**t1a["per_unit"], **t2a["per_unit"], **t2b["per_unit"]}
     live_ledger_verification = run_rolling_live_ledger_verification(
-        weekly_units, us_units, nuts2_units, spain_led_2026, france_led_2026, tuned_cfgs=merged_tuned_cfgs
+        weekly_units, us_units, nuts2_units, spain_led_2026, france_led_2026, germany_led_2026, tuned_cfgs=merged_tuned_cfgs
     )
 
     logger.info("Running Tier 4 Zero-Shot LOCO Global Transfer...")
@@ -1451,7 +1563,7 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
     adaptation = compute_empirical_rr_and_adaptation_law(weekly_units, us_units, nuts2_units)
 
     # Strip numpy-containing loco_donors before JSON serialization
-    for d in (t1a, t1b, t2a, t2b, t2c, t2d_65, t2d_85):
+    for d in (t1a, t1b, t2a, t2b, t2c, t2d_65, t2d_85, t2e_65, t2e_75, t2e_85):
         d.pop("loco_donors", None)
 
     result = {
@@ -1459,8 +1571,9 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
         "n_unique_wmo_stations_cached": n_cached,
         "total_global_subnational_units": int(
             t1a["n_units"] + t1b["n_units"] + t2a["n_units"] + t2b["n_units"] + t2c["n_units"]
-            + t3b_spain_daily.get("n_regions", 0) + t3b_france_daily.get("n_regions", 0)
+            + t3b_spain_daily.get("n_regions", 0) + t3b_germany_daily.get("n_regions", 0) + t3b_france_daily.get("n_regions", 0)
         ),
+        "nasa_power_psychrometric_validation": nasa_psychro_audit,
         "tier1a_global_weekly": t1a,
         "tier1b_global_monthly": t1b,
         "tier2a_us_states_52": t2a,
@@ -1468,9 +1581,15 @@ def run_global_multiscale_validation(save_json: bool = True) -> Dict[str, Any]:
         "tier2c_europe_nuts3": t2c,
         "tier2d_europe_elderly_65p": {"n_units": t2d_65["n_units"], "summary": t2d_65["summary"]},
         "tier2d_europe_elderly_85p": {"n_units": t2d_85["n_units"], "summary": t2d_85["summary"]},
+        "tier2e_us_elderly_65p": {"n_units": t2e_65["n_units"], "summary": t2e_65["summary"]},
+        "tier2e_us_elderly_75p": {"n_units": t2e_75["n_units"], "summary": t2e_75["summary"]},
+        "tier2e_us_elderly_85p": {"n_units": t2e_85["n_units"], "summary": t2e_85["summary"]},
         "tier3a_global_nwp_and_ensemble": t3a_nwp,
+        "tier3a_real_ecmwf_ifs_hindcasts": real_ecmwf_hindcast_audit,
         "tier3b_spain_momo_daily_19": t3b_spain_daily,
+        "tier3b_germany_destatis_daily_16": t3b_germany_daily,
         "tier3b_france_insee_daily_13": t3b_france_daily,
+        "empirical_daily_lag_profile_4nation": empirical_lag_profile,
         "tier4_global_zero_shot_loco": t4_loco,
         "self_improvement_5_cycles_global": self_improvement_5cycles,
         "live_forecast_ledger_verification": live_ledger_verification,

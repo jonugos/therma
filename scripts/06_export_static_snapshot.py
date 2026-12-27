@@ -13,7 +13,7 @@ def main() -> None:
     (dist / "static_api").mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(ROOT_DIR / "web" / "index.html", dist / "index.html")
-    for gf in ["world_countries.geojson", "us_states.geojson", "europe_nuts2.geojson", "pt_uls_41.topojson"]:
+    for gf in ["world_countries.geojson", "us_states.geojson", "europe_nuts1.geojson", "europe_nuts2.geojson", "pt_uls_41.topojson"]:
         src = DATA_GEO_DIR / gf
         if src.exists():
             shutil.copy2(src, dist / "geo" / gf)
